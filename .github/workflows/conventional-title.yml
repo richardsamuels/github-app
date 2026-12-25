@@ -4,19 +4,12 @@ on:
   pull_request:
     types: [opened, edited, synchronize, reopened, ready_for_review]
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   title:
     name: Conventional PR title
     runs-on: ubuntu-latest
     steps:
-      - name: Check the squash commit subject
-        env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-        run: |
-          pattern='^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([^()]+\))?!?: [^[:space:]]'
-          if [[ ! "$PR_TITLE" =~ $pattern ]]; then
-            echo "::error::Use a Conventional Commit title such as 'feat(checks): add approval buttons' or 'fix: validate webhook signatures'."
-            exit 1
-          fi
+      - uses: richardsamuels/actions/conventional-pr-title@aa1a6aa2e6c7480699adcdf26d2a1c6f9b5cab1f # master
