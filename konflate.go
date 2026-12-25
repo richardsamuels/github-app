@@ -32,7 +32,7 @@ type render struct {
 		HeadSHA             string
 		Summary             *struct{ Removed, Added, Changed *int }
 		Failures            []json.RawMessage
-		Warnings            []struct{ Level string }
+		Warnings            []struct{ Level, Rule, Resource, Detail string }
 		Withheld, Truncated int
 		Resources           []struct{ Parent, Kind, Name, Status string }
 	}
@@ -41,18 +41,73 @@ type render struct {
 var incomplete = errors.New("incomplete Konflate render")
 var identity = regexp.MustCompile("^[a-zA-Z0-9_./: -]+$")
 
+// Konflate 0.7.3 identifies the withheld side only in the warning text.
+// Accept direct output from one resumed parent per warning. A new format
+// or a withheld subtree needs review of the upstream contract first.
+var suspendedBase = regexp.MustCompile("^suspended on base; its (1 rendered resource is|([2-9]|[1-9][0-9]+) rendered resources are) left out of the diff$")
+
+func (env *render) resumedParents() ([]string, error) {
+	d := env.Diff
+	resumed := make(map[string]int)
+	withheld := make(map[string]string)
+	for _, w := range d.Warnings {
+		if w.Level == "blocking" {
+			return nil, incomplete
+		}
+		if d.Withheld == 0 {
+			continue
+		}
+		switch w.Rule {
+		case "resumes":
+			if w.Level != "caution" {
+				return nil, incomplete
+			}
+			resumed[w.Resource]++
+		case "diff-withheld":
+			if w.Level != "caution" || !suspendedBase.MatchString(w.Detail) || withheld[w.Resource] != "" {
+				return nil, incomplete
+			}
+			withheld[w.Resource] = w.Detail
+		}
+	}
+	if len(withheld) != d.Withheld {
+		return nil, incomplete
+	}
+	if len(withheld) == 0 {
+		return nil, nil
+	}
+	var rows []string
+	for _, item := range d.Resources {
+		label := item.Kind + " " + item.Name
+		detail, ok := withheld[label]
+		if !ok {
+			continue
+		}
+		if (item.Kind != "Kustomization" && item.Kind != "HelmRelease") ||
+			item.Status != "changed" || resumed[label] != 1 || !identity.MatchString(item.Name) {
+			return nil, incomplete
+		}
+		delete(resumed, label)
+		rows = append(rows, fmt.Sprintf("- `%s` — %s", label, detail))
+	}
+	if len(rows) != d.Withheld {
+		return nil, incomplete
+	}
+	sort.Strings(rows)
+	return rows, nil
+}
+
 func (env *render) plan(number int, sha string) (string, string, error) {
 	d := env.Diff
 	if env.PR.Number != number || !env.PR.Open || env.PR.Fork || env.PR.HeadSHA != sha || env.Hidden || d.PRNumber != number || d.HeadSHA != sha {
 		return "", "", stale
 	}
-	if env.Status != "ready" || env.Error != "" || env.RefreshError != "" || len(d.Failures) > 0 || d.Withheld != 0 || d.Truncated != 0 {
+	if env.Status != "ready" || env.Error != "" || env.RefreshError != "" || len(d.Failures) > 0 || d.Truncated != 0 {
 		return "", "", incomplete
 	}
-	for _, warning := range d.Warnings {
-		if warning.Level == "blocking" {
-			return "", "", incomplete
-		}
+	resumes, err := env.resumedParents()
+	if err != nil {
+		return "", "", err
 	}
 	counts := d.Summary
 	if counts == nil || counts.Removed == nil || counts.Added == nil || counts.Changed == nil {
@@ -80,11 +135,18 @@ func (env *render) plan(number int, sha string) (string, string, error) {
 	if len(rows) != *counts.Removed || added != *counts.Added || changed != *counts.Changed {
 		return "", "", incomplete
 	}
-	if len(rows) == 0 {
+	if len(rows) == 0 && len(resumes) == 0 {
 		return "success", "Konflate found no resource deletions.", nil
 	}
-	sort.Strings(rows)
-	summary := "## Proposed deletions\n\n| Flux owner | Kind | Namespace / name |\n| --- | --- | --- |\n" + strings.Join(rows, "\n") + "\n\nApproval records your review of this commit. It does not delete resources."
+	var summary string
+	if len(resumes) > 0 {
+		summary = "## Resuming reconciliation\n\nKonflate could not compare these resources against the suspended base. Review accumulated changes before approving.\n\n" + strings.Join(resumes, "\n") + "\n\n"
+	}
+	if len(rows) > 0 {
+		sort.Strings(rows)
+		summary += "## Proposed deletions\n\n| Flux owner | Kind | Namespace / name |\n| --- | --- | --- |\n" + strings.Join(rows, "\n") + "\n\n"
+	}
+	summary += "Approval records your review of this commit. It does not delete resources."
 	if len(summary) > 64000 {
 		return "", "", incomplete
 	}
