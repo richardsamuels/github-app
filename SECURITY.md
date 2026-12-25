@@ -26,3 +26,7 @@ GitHub does not automatically retry failed webhooks. After resolving an outage, 
 3. Review logs and failed deliveries before restoring access. Verify an approval on a test PR before resuming merges. Triage CodeQL, secret scanning and dependency alerts regularly.
 
 To remove a repository, coordinate replacement of its required check, remove installation access and delete its TOML entry and caller secret. Restart the service. It has no local database. GitHub retains check summaries and approval history. Keep personal or sensitive information out of summaries and purge operator logs under the deployment's retention policy.
+
+## Konflate trust
+
+Konflate can cause the check to pass. Restrict traffic to a trusted instance for the configured repository. Protect the network path and restrict access to rendered diffs. Require an up-to-date branch so an older comparison cannot authorize a merge after the base changes.

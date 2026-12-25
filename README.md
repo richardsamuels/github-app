@@ -37,6 +37,14 @@ Mount the app key, webhook secret and repository tokens read-only where the cont
 
 The app writes JSON logs to stderr. It verifies [GitHub webhook signatures](https://docs.github.com/en/webhooks/webhook-events-and-payloads#delivery-headers) with the Go client's HMAC verifier. GitHub documents SHA-256 and legacy SHA-1. For compatibility, the app also accepts SHA-512. It checks `X-Hub-Signature-512`, `X-Hub-Signature-256` and `X-Hub-Signature` in that order. Only the first present header counts. Invalid or duplicate values fail verification.
 
+## Review Konflate deletions
+
+Set `konflate_url` in the repository table as shown in [config.example.toml](config.example.toml). Subscribe to **Pull request** and **Check run** events. Keep the token file configured. The service rejects direct submissions for this repository.
+
+Opening or updating a same-repository PR starts **Manual approval** immediately. The service polls Konflate every 20 seconds. A complete render with no removals passes. A removal requires **Approve** in Checks. The app checks the plan again on click. Failed or incomplete renders block review. Forks are unsupported.
+
+Only resources in the rendered diff count. Review the coverage of encrypted manifests, external sources and cascading deletions before relying on the check.
+
 ## Self-approval
 
 When the author clicks, the app checks [active branch rules](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch) and [classic branch protection](https://docs.github.com/en/rest/branches/branch-protection#get-branch-protection) on the PR's target branch. Reading classic protection requires **Administration** read.
@@ -47,7 +55,7 @@ Requiring a PR with zero approvals still permits self-approval. A positive appro
 
 Keep `POST /v1/checks` private to trusted callers. Run the caller on every new head commit and whenever the base or plan changes. Never expose the token to code from a pull request. Send the full lowercase PR head commit ID, even when CI checks out a synthetic merge commit. The app accepts both [Git object formats](https://git-scm.com/docs/git-init#Documentation/git-init.txt---object-formatltformatgt), SHA-1 (40 hexadecimal characters) and SHA-256 (64). It compares the full head and base IDs independently of the webhook signature algorithm.
 
-A new commit needs a fresh approval. GitHub keeps the old check on its original commit. The required check stays missing on the new commit until the caller submits it. Returning to a previously approved SHA with an identical base and summary can reuse its approval.
+A new commit needs a fresh approval. GitHub keeps the old check on its original commit. In caller mode the required check stays missing on the new commit until the caller submits it. Returning to a previously approved SHA with an identical base and summary can reuse its approval.
 
 ```sh
 curl --fail-with-body "$APP_URL/v1/checks" \

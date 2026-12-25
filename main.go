@@ -16,6 +16,7 @@ import (
 )
 
 type repository struct {
+	konflate     string
 	ID           int64
 	protection   *github.Client
 	deliveries   [256]string
@@ -46,6 +47,11 @@ func main() {
 	if err != nil {
 		slog.Error("startup failed", "error", err)
 		os.Exit(1)
+	}
+	for _, repo := range s.repos {
+		if repo.konflate != "" {
+			go s.follow(repo)
+		}
 	}
 	srv := http.Server{Addr: ":8080", Handler: s.routes(), ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
 	slog.Info("listening", "address", srv.Addr, "repositories", len(s.repos))
@@ -82,7 +88,11 @@ func (s *server) request(w http.ResponseWriter, r *http.Request) {
 	}
 	repo.mu.Lock()
 	defer repo.mu.Unlock()
-	run, err := s.ensure(r.Context(), repo, q.PR, q.SHA, q.Summary)
+	if repo.konflate != "" {
+		http.Error(w, "Konflate manages this repository", 409)
+		return
+	}
+	run, err := s.publish(r.Context(), repo, q.PR, q.SHA, "action_required", q.Summary)
 	if err != nil {
 		failure(w, err)
 		return
@@ -101,6 +111,10 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 	if !validSignature(r.Header, payload, []byte(s.secret)) {
 		slog.Warn("invalid webhook signature", "peer", r.RemoteAddr)
 		w.WriteHeader(401)
+		return
+	}
+	if r.Header.Get("X-GitHub-Event") == "pull_request" {
+		s.opened(w, r, payload)
 		return
 	}
 	if r.Header.Get("X-GitHub-Event") != "check_run" {

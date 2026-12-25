@@ -8,3 +8,4 @@ button_label = "Approve"
 repository_id = 123456789
 installation_id = 67890
 token_file = "/run/secrets/owner-repo-token"
+# konflate_url = "http://konflate.default.svc.cluster.local:8080"
