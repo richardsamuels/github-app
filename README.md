@@ -45,6 +45,8 @@ Opening or updating a same-repository PR starts **Manual approval** immediately.
 
 Failed and incomplete renders block review, with one exception. When a PR resumes suspended Flux controllers, Konflate can omit their output from the comparison. Each withheld parent must match a changed Kustomization or HelmRelease, a `resumes` warning and a `diff-withheld` warning identifying suspension on the base alone. The check lists every exception and requires manual approval even with no visible removals. Inspect the accumulated changes for those parents before approving. Unknown warning formats, unmatched counts and mixed causes block review.
 
+To refresh cached plans on app startup, set `konflate_push_token_file` in the repository table and set Konflate’s `KONFLATE_PUSH_TOKEN` to the same dedicated secret. Use a trusted private endpoint. The first successful PR list triggers one refresh request per eligible open PR. Subsequent polls retry failed submissions. Check updates and completed renders never request a refresh. Omit the setting for read-only access.
+
 Only resources in the rendered diff count. Review the coverage of encrypted manifests, external sources and cascading deletions before relying on the check.
 
 ## Self-approval

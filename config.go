@@ -27,6 +27,7 @@ type config struct {
 		Installation int64  `toml:"installation_id"`
 		Token        string `toml:"token_file"`
 		Konflate     string `toml:"konflate_url"`
+		PushToken    string `toml:"konflate_push_token_file"`
 	} `toml:"repositories"`
 }
 
@@ -51,6 +52,9 @@ func readConfig(path string) (config, error) {
 		_, name, _ := strings.Cut(full, "/")
 		if !valid.MatchString(full) || name == "." || name == ".." || entry.ID <= 0 || ids[entry.ID] || entry.Installation <= 0 || entry.Token == "" {
 			return config{}, fmt.Errorf("invalid repository configuration for %q", full)
+		}
+		if entry.PushToken != "" && entry.Konflate == "" {
+			return config{}, errors.New("konflate_push_token_file requires konflate_url")
 		}
 		if entry.Konflate != "" {
 			u, err := url.Parse(entry.Konflate)
@@ -91,6 +95,17 @@ func newServer(c config) (*server, error) {
 			return nil, errors.New("each repository token and the webhook secret must be unique")
 		}
 		used[token] = true
+		var push string
+		if entry.PushToken != "" {
+			push, err = readSecret(entry.PushToken)
+			if err != nil {
+				return nil, err
+			}
+			if used[push] {
+				return nil, errors.New("use a dedicated Konflate push token")
+			}
+			used[push] = true
+		}
 		client, err := installationClient(c, entry.Installation, entry.ID, false)
 		if err != nil {
 			return nil, err
@@ -100,7 +115,7 @@ func newServer(c config) (*server, error) {
 			return nil, err
 		}
 		owner, name, _ := strings.Cut(full, "/")
-		s.repos[full] = &repository{konflate: strings.TrimRight(entry.Konflate, "/"), ID: entry.ID, Installation: entry.Installation, Token: token, client: client, protection: protection, owner: owner, name: name}
+		s.repos[full] = &repository{pushToken: push, konflate: strings.TrimRight(entry.Konflate, "/"), ID: entry.ID, Installation: entry.Installation, Token: token, client: client, protection: protection, owner: owner, name: name}
 	}
 	return s, nil
 }

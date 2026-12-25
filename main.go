@@ -17,6 +17,7 @@ import (
 
 type repository struct {
 	konflate     string
+	pushToken    string
 	ID           int64
 	protection   *github.Client
 	deliveries   [256]string

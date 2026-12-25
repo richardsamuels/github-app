@@ -33,6 +33,8 @@ token_file="/token"
 		valid      bool
 	}{
 		{"defaults", data, true},
+		{"refresh", data + "konflate_url='http://konflate:8080'\nkonflate_push_token_file='/push'\n", true},
+		{"refresh without url", data + "konflate_push_token_file='/push'\n", false},
 		{"custom", "check_name='Change review'\nbutton_label='Allow'\n" + data, true},
 		{"unknown", data + "typo=true", false},
 		{"missing ID", strings.ReplaceAll(data, "repository_id=101", ""), false},

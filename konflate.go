@@ -171,13 +171,20 @@ func (r *repository) read(ctx context.Context, path string, dst any) error {
 	return json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(dst)
 }
 
-func (r *repository) plan(ctx context.Context, n int, sha string) (string, string, error) {
+func (r *repository) verifySource(ctx context.Context) error {
 	var meta struct{ Repo, Forge string }
 	if err := r.read(ctx, "meta", &meta); err != nil {
-		return "", "", err
+		return err
 	}
 	if meta.Forge != "github" || !strings.EqualFold(meta.Repo, r.owner+"/"+r.name) {
-		return "", "", stale
+		return stale
+	}
+	return nil
+}
+
+func (r *repository) plan(ctx context.Context, n int, sha string) (string, string, error) {
+	if err := r.verifySource(ctx); err != nil {
+		return "", "", err
 	}
 	var env render
 	if err := r.read(ctx, fmt.Sprintf("prs/%d/diff", n), &env); err != nil {
@@ -222,14 +229,17 @@ func (s *server) opened(w http.ResponseWriter, req *http.Request, body []byte) {
 // changed snapshots consume GitHub API calls. Failed writes get another attempt.
 func (s *server) follow(r *repository) {
 	seen := map[int]reviewPR{}
+	var startup startupRefresh
 	for {
 		var prs []reviewPR
 		if err := r.read(context.Background(), "prs", &prs); err != nil {
 			slog.Warn("Konflate list unavailable", "repository_id", r.ID)
+		} else if err := startup.queue(context.Background(), r, prs); err != nil {
+			slog.Warn("Konflate startup refresh unavailable", "repository_id", r.ID, "error_type", fmt.Sprintf("%T", err))
 		} else {
 			next := map[int]reviewPR{}
 			for _, p := range prs {
-				if !p.Open || p.Fork || p.Hidden || p.Number <= 0 || !validCommitID.MatchString(p.HeadSHA) {
+				if !p.eligible() {
 					continue
 				}
 				if seen[p.Number] != p {
