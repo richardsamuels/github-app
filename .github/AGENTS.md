@@ -1,0 +1,1 @@
+Update `&container_paths` in [container.yml](workflows/container.yml) when build inputs change. Reuse the anchor for pushes to master. Pin actions by full commit SHA and keep the release tag in a comment.
