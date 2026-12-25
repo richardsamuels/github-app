@@ -97,7 +97,53 @@ func (env *render) resumedParents() ([]string, error) {
 	return rows, nil
 }
 
-func (env *render) plan(number int, sha string) (string, string, error) {
+var kustomizationLabel = regexp.MustCompile(`^Kustomization [a-z0-9][-a-z0-9]*/[a-z0-9][-a-z0-9.]*$`)
+
+const unmanagedHeading = "## Retained resources"
+
+// Konflate 0.7.3 aggregates non-pruned removals by owner. Only the warning
+// detail carries a count. Require exact coverage and fall back to manual
+// review when the format changes or evidence is missing or contradictory.
+func (env *render) allUnpruned() bool {
+	counts := map[string]int{}
+	for _, item := range env.Diff.Resources {
+		if item.Status == "removed" {
+			if !kustomizationLabel.MatchString(item.Parent) {
+				return false
+			}
+			counts[item.Parent]++
+		}
+	}
+	if len(counts) == 0 {
+		return false
+	}
+	for _, w := range env.Diff.Warnings {
+		if strings.Contains(w.Detail, "(the Kustomization prunes:") {
+			return false
+		}
+		switch w.Rule {
+		case "resumes", "diff-withheld":
+			return false
+		case "not-pruned":
+			count := counts[w.Resource]
+			if w.Level != "caution" || count == 0 {
+				return false
+			}
+			noun, pronoun := "resources", "them"
+			if count == 1 {
+				noun, pronoun = "resource", "it"
+			}
+			expected := fmt.Sprintf("%d removed %s under %s, which does not prune; Flux will leave %s running in-cluster, unmanaged", count, noun, w.Resource, pronoun)
+			if w.Detail != expected {
+				return false
+			}
+			delete(counts, w.Resource)
+		}
+	}
+	return len(counts) == 0
+}
+
+func (env *render) plan(number int, sha string, skipUnpruned bool) (string, string, error) {
 	d := env.Diff
 	if env.PR.Number != number || !env.PR.Open || env.PR.Fork || env.PR.HeadSHA != sha || env.Hidden || d.PRNumber != number || d.HeadSHA != sha {
 		return "", "", stale
@@ -138,19 +184,27 @@ func (env *render) plan(number int, sha string) (string, string, error) {
 	if len(rows) == 0 && len(resumes) == 0 {
 		return "success", "Konflate found no resource deletions.", nil
 	}
+	result, heading := "action_required", "## Proposed deletions"
+	if skipUnpruned && len(resumes) == 0 && env.allUnpruned() {
+		result, heading = "success", unmanagedHeading
+	}
 	var summary string
 	if len(resumes) > 0 {
 		summary = "## Resuming reconciliation\n\nKonflate could not compare these resources against the suspended base. Review accumulated changes before approving.\n\n" + strings.Join(resumes, "\n") + "\n\n"
 	}
 	if len(rows) > 0 {
 		sort.Strings(rows)
-		summary += "## Proposed deletions\n\n| Flux owner | Kind | Namespace / name |\n| --- | --- | --- |\n" + strings.Join(rows, "\n") + "\n\n"
+		summary += heading + "\n\n| Flux owner | Kind | Namespace / name |\n| --- | --- | --- |\n" + strings.Join(rows, "\n") + "\n\n"
 	}
-	summary += "Approval records your review of this commit. It does not delete resources."
+	if result == "success" {
+		summary += "Konflate reports pruning disabled for every owner above. Flux will leave these resources running and unmanaged."
+	} else {
+		summary += "Approval records your review of this commit. It does not delete resources."
+	}
 	if len(summary) > 64000 {
 		return "", "", incomplete
 	}
-	return "action_required", summary, nil
+	return result, summary, nil
 }
 
 var renderClient = &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -190,7 +244,7 @@ func (r *repository) plan(ctx context.Context, n int, sha string) (string, strin
 	if err := r.read(ctx, fmt.Sprintf("prs/%d/diff", n), &env); err != nil {
 		return "", "", err
 	}
-	return env.plan(n, sha)
+	return env.plan(n, sha, r.skipUnpruned)
 }
 
 func (s *server) opened(w http.ResponseWriter, req *http.Request, body []byte) {

@@ -41,7 +41,9 @@ The app writes JSON logs to stderr. It verifies [GitHub webhook signatures](http
 
 Set `konflate_url` in the repository table as shown in [config.example.toml](config.example.toml). Subscribe to **Pull request** and **Check run** events. Keep the token file configured. The service rejects direct submissions for this repository.
 
-Opening or updating a same-repository PR starts **Manual approval** immediately. The service polls Konflate every 20 seconds. A complete render with no removals passes. A removal requires **Approve** in Checks. The app checks the plan again on click. Forks are unsupported.
+Opening or updating a same-repository PR starts **Manual approval** immediately. The service polls Konflate every 20 seconds. A complete render with no removals passes. By default every removal requires **Approve** in Checks, even if Flux pruning is disabled. The app checks the plan again on click. Forks are unsupported.
+
+To skip approval for resources that Flux leaves running and unmanaged, set `skip_approval_when_pruning_disabled = true` in that repository’s TOML table. Enable it only if the Konflate review overlay reflects the deployed Flux pruning policy. The app relies on Konflate’s rendered comparison and does not query the cluster. The check lists retained resources and passes only when a matching `not-pruned` warning accounts for every removal under each Kustomization. Mixed pruning policies among removals, unknown owners and ambiguous warnings still require approval.
 
 Failed and incomplete renders block review, with one exception. When a PR resumes suspended Flux controllers, Konflate can omit their output from the comparison. Each withheld parent must match a changed Kustomization or HelmRelease, a `resumes` warning and a `diff-withheld` warning identifying suspension on the base alone. The check lists every exception and requires manual approval even with no visible removals. Inspect the accumulated changes for those parents before approving. Unknown warning formats, unmatched counts and mixed causes block review.
 
