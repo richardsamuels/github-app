@@ -32,7 +32,7 @@ Add one table per repository using its exact GitHub name. The check name and but
 
 Mount the app key, webhook secret and repository tokens read-only where the container user can read them. Generate each token and the webhook secret separately with `openssl rand -hex 32`. Each secret file must contain at least 32 bytes. The app strips trailing line endings. Restart after changing configuration or credentials.
 
-The app writes JSON logs to stderr. It verifies [GitHub webhook signatures](https://docs.github.com/en/webhooks/webhook-events-and-payloads#delivery-headers) using SHA-256 when present. It accepts the legacy SHA-1 signature only when the SHA-256 header is absent.
+The app writes JSON logs to stderr. It verifies [GitHub webhook signatures](https://docs.github.com/en/webhooks/webhook-events-and-payloads#delivery-headers) with the Go client's HMAC verifier. GitHub documents SHA-256 and legacy SHA-1. For compatibility, the app also accepts SHA-512. It checks `X-Hub-Signature-512`, `X-Hub-Signature-256` and `X-Hub-Signature` in that order. Only the first present header counts. Invalid or duplicate values fail verification.
 
 ## Self-approval
 
@@ -42,7 +42,7 @@ Requiring a PR with zero approvals still permits self-approval. A positive appro
 
 ## Request review
 
-Keep `POST /v1/checks` private to trusted callers. Run the caller on every new head commit and whenever the base or plan changes. Never expose the token to code from a pull request. Send the full lowercase PR head SHA (40 or 64 hexadecimal characters), even when CI checks out a synthetic merge commit.
+Keep `POST /v1/checks` private to trusted callers. Run the caller on every new head commit and whenever the base or plan changes. Never expose the token to code from a pull request. Send the full lowercase PR head commit ID, even when CI checks out a synthetic merge commit. The app accepts both [Git object formats](https://git-scm.com/docs/git-init#Documentation/git-init.txt---object-formatltformatgt), SHA-1 (40 hexadecimal characters) and SHA-256 (64). It compares the full head and base IDs independently of the webhook signature algorithm.
 
 A new commit needs a fresh approval. GitHub keeps the old check on its original commit. The required check stays missing on the new commit until the caller submits it. Returning to a previously approved SHA with an identical base and summary can reuse its approval.
 

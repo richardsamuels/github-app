@@ -16,9 +16,9 @@ import (
 )
 
 var (
-	validSHA = regexp.MustCompile("^([0-9a-f]{40}|[0-9a-f]{64})$")
-	stale    = errors.New("check or pull request has changed")
-	denied   = errors.New("write access required")
+	validCommitID = regexp.MustCompile("^([0-9a-f]{40}|[0-9a-f]{64})$")
+	stale         = errors.New("check or pull request has changed")
+	denied        = errors.New("write access required")
 )
 
 func failure(w http.ResponseWriter, err error) {
@@ -38,7 +38,7 @@ func (r *repository) base(ctx context.Context, pr int, sha string, approver int6
 	if err != nil {
 		return "", err
 	}
-	if p.GetState() != "open" || p.GetHead().GetSHA() != sha || !strings.EqualFold(p.GetHead().GetRepo().GetFullName(), r.owner+"/"+r.name) || !validSHA.MatchString(p.GetBase().GetSHA()) {
+	if p.GetState() != "open" || p.GetHead().GetSHA() != sha || !strings.EqualFold(p.GetHead().GetRepo().GetFullName(), r.owner+"/"+r.name) || !validCommitID.MatchString(p.GetBase().GetSHA()) {
 		return "", stale
 	}
 	if approver != 0 {
@@ -77,7 +77,8 @@ func (s *server) current(ctx context.Context, r *repository, sha string) (*githu
 // GitHub stores the review context in external_id. A new nonce prevents
 // replay even if an earlier version of the summary is restored.
 func revision(pr int, base, summary string) string {
-	return fmt.Sprintf("v1:%d:%s:%x:", pr, base, sha256.Sum256([]byte(summary)))
+	summaryDigest := sha256.Sum256([]byte(summary))
+	return fmt.Sprintf("v1:%d:%s:%x:", pr, base, summaryDigest)
 }
 
 func (s *server) ensure(ctx context.Context, r *repository, pr int, sha, summary string) (*github.CheckRun, error) {
@@ -117,7 +118,7 @@ func (s *server) ensure(ctx context.Context, r *repository, pr int, sha, summary
 func (s *server) approve(ctx context.Context, r *repository, e *github.CheckRunEvent) error {
 	clicked := e.GetCheckRun()
 	sha := clicked.GetHeadSHA()
-	if !validSHA.MatchString(sha) || clicked.GetID() <= 0 {
+	if !validCommitID.MatchString(sha) || clicked.GetID() <= 0 {
 		return stale
 	}
 	run, err := s.current(ctx, r, sha)

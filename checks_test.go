@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -319,7 +320,7 @@ func TestNewCommitNeedsApproval(t *testing.T) {
 			old := f.click()
 			f.post("/webhook", old, "secret", 204)
 			previous := f.run
-			f.head = strings.Repeat("c", size)
+			f.head = f.head[:size-1] + "c"
 			f.post("/v1/checks", q, "token", 409)
 			q["sha"] = f.head
 			f.post("/v1/checks", q, "token", 200)
@@ -332,12 +333,38 @@ func TestNewCommitNeedsApproval(t *testing.T) {
 	}
 }
 
+func TestFullCommitIDs(t *testing.T) {
+	f := setup(t)
+	f.head = headSHA + strings.Repeat("c", 24)
+	f.base = strings.Repeat("b", 64)
+	q := plan("review")
+	// A 40-character prefix is a valid SHA-1 ID but cannot identify this SHA-256 head.
+	f.post("/v1/checks", q, "token", 409)
+	for _, invalid := range []string{f.head[:39], f.head[:41], f.head[:63], f.head + "0", f.head[:63] + "z"} {
+		q["sha"] = invalid
+		f.post("/v1/checks", q, "token", 400)
+	}
+	q["sha"] = f.head
+	f.post("/v1/checks", q, "token", 200)
+	click := f.click()
+	click["check_run"].(object)["head_sha"] = headSHA
+	f.post("/webhook", click, "secret", 409)
+	f.base = f.base[:63] + "d"
+	f.post("/webhook", f.click(), "secret", 409)
+	if f.writes != 1 {
+		t.Fatal("unexpected approval after a partial commit match")
+	}
+}
+
 func TestWebhookSignatures(t *testing.T) {
 	payload, key := []byte("payload"), []byte("key")
 	legacy := hmac.New(sha1.New, key)
 	legacy.Write(payload)
 	modern := hmac.New(sha256.New, key)
 	modern.Write(payload)
+	extended := hmac.New(sha512.New, key)
+	extended.Write(payload)
+	c := fmt.Sprintf("sha512=%x", extended.Sum(nil))
 	a := fmt.Sprintf("sha1=%x", legacy.Sum(nil))
 	b := fmt.Sprintf("sha256=%x", modern.Sum(nil))
 	for _, tc := range []struct {
@@ -346,6 +373,9 @@ func TestWebhookSignatures(t *testing.T) {
 		want           bool
 	}{
 		{"missing", nil, nil, false},
+		{"generic SHA-256", []string{b}, nil, true},
+		{"generic SHA-512", []string{c}, nil, true},
+		{"unsupported", []string{"unknown=bad"}, nil, false},
 		{"legacy", []string{a}, nil, true},
 		{"modern", nil, []string{b}, true},
 		{"both", []string{a}, []string{b}, true},
@@ -365,6 +395,37 @@ func TestWebhookSignatures(t *testing.T) {
 			}
 			if validSignature(h, payload, key) != tc.want || validSignature(h, []byte("changed"), key) {
 				t.Error("unexpected signature validation")
+			}
+		})
+	}
+}
+
+func TestSHA512Header(t *testing.T) {
+	payload, key := []byte("event"), []byte("key")
+	mac := hmac.New(sha512.New, key)
+	mac.Write(payload)
+	sig := fmt.Sprintf("sha512=%x", mac.Sum(nil))
+	other := hmac.New(sha256.New, key)
+	other.Write(payload)
+	fallback := fmt.Sprintf("sha256=%x", other.Sum(nil))
+	for _, tc := range []struct {
+		name   string
+		values []string
+		want   bool
+	}{
+		{"valid", []string{sig}, true},
+		{"duplicate", []string{sig, sig}, false},
+		{"wrong algorithm", []string{fallback}, false},
+		{"invalid with valid fallback", []string{"sha512=bad"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := http.Header{}
+			headers.Set("X-Hub-Signature-256", fallback)
+			for _, v := range tc.values {
+				headers.Add("X-Hub-Signature-512", v)
+			}
+			if validSignature(headers, payload, key) != tc.want || validSignature(headers, []byte("changed"), key) {
+				t.Error("unexpected SHA-512 signature result")
 			}
 		})
 	}

@@ -67,7 +67,7 @@ func (s *server) request(w http.ResponseWriter, r *http.Request) {
 	}
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10))
 	d.DisallowUnknownFields()
-	if d.Decode(&q) != nil || d.Decode(new(any)) != io.EOF || q.PR <= 0 || !validSHA.MatchString(q.SHA) || strings.TrimSpace(q.Summary) == "" || len(q.Summary) > 64000 {
+	if d.Decode(&q) != nil || d.Decode(new(any)) != io.EOF || q.PR <= 0 || !validCommitID.MatchString(q.SHA) || strings.TrimSpace(q.Summary) == "" || len(q.Summary) > 64000 {
 		http.Error(w, "invalid request", 400)
 		return
 	}
@@ -129,13 +129,19 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(204)
 }
 
-// Prefer SHA-256. A malformed or invalid SHA-256 header must never fall back to SHA-1.
+// Algorithm-specific headers take precedence. Never retry a failed signature
+// against a weaker header. The generic header carries its own algorithm prefix.
 func validSignature(headers http.Header, body, secret []byte) bool {
-	values := headers.Values("X-Hub-Signature-256")
-	prefix := "sha256="
-	if len(values) == 0 {
-		values = headers.Values("X-Hub-Signature")
-		prefix = "sha1="
+	for _, h := range []struct{ header, prefix string }{
+		{"X-Hub-Signature-512", "sha512="},
+		{github.SHA256SignatureHeader, "sha256="},
+		{github.SHA1SignatureHeader, ""},
+	} {
+		values := headers.Values(h.header)
+		if len(values) == 0 {
+			continue
+		}
+		return len(values) == 1 && strings.HasPrefix(values[0], h.prefix) && github.ValidateSignature(values[0], body, secret) == nil
 	}
-	return len(values) == 1 && strings.HasPrefix(values[0], prefix) && github.ValidateSignature(values[0], body, secret) == nil
+	return false
 }
