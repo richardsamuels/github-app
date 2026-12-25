@@ -6,7 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -16,7 +16,7 @@ import (
 )
 
 var (
-	validSHA = regexp.MustCompile("^[0-9a-f]{40}$")
+	validSHA = regexp.MustCompile("^([0-9a-f]{40}|[0-9a-f]{64})$")
 	stale    = errors.New("check or pull request has changed")
 	denied   = errors.New("write access required")
 )
@@ -25,21 +25,31 @@ func failure(w http.ResponseWriter, err error) {
 	switch err {
 	case stale:
 		http.Error(w, err.Error(), 409)
-	case denied:
+	case denied, independentReview:
 		http.Error(w, err.Error(), 403)
 	default:
-		log.Printf("GitHub request failed (%T)", err)
+		slog.Error("GitHub request failed", "error_type", fmt.Sprintf("%T", err))
 		http.Error(w, "GitHub request failed", 502)
 	}
 }
 
-func (r *repository) base(ctx context.Context, pr int, sha string) (string, error) {
+func (r *repository) base(ctx context.Context, pr int, sha string, approver int64) (string, error) {
 	p, _, err := r.client.PullRequests.Get(ctx, r.owner, r.name, pr)
 	if err != nil {
 		return "", err
 	}
 	if p.GetState() != "open" || p.GetHead().GetSHA() != sha || !strings.EqualFold(p.GetHead().GetRepo().GetFullName(), r.owner+"/"+r.name) || !validSHA.MatchString(p.GetBase().GetSHA()) {
 		return "", stale
+	}
+	if approver != 0 {
+		if p.GetUser().GetID() <= 0 {
+			return "", stale
+		}
+		if approver == p.GetUser().GetID() {
+			if err := r.selfApproval(ctx, p.GetBase().GetRef()); err != nil {
+				return "", err
+			}
+		}
 	}
 	return p.GetBase().GetSHA(), nil
 }
@@ -71,7 +81,7 @@ func revision(pr int, base, summary string) string {
 }
 
 func (s *server) ensure(ctx context.Context, r *repository, pr int, sha, summary string) (*github.CheckRun, error) {
-	base, err := r.base(ctx, pr, sha)
+	base, err := r.base(ctx, pr, sha, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -134,7 +144,7 @@ func (s *server) approve(ctx context.Context, r *repository, e *github.CheckRunE
 	if perm.GetUser().GetID() != e.GetSender().GetID() || (perm.GetPermission() != "write" && perm.GetPermission() != "admin") {
 		return denied
 	}
-	base, err := r.base(ctx, pr, sha)
+	base, err := r.base(ctx, pr, sha, e.GetSender().GetID())
 	if err != nil {
 		return err
 	}

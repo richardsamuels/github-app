@@ -2,27 +2,23 @@ package main
 
 import (
 	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
-	"io"
-	"log"
-	"net/http"
 	"os"
-	"regexp"
-	"strconv"
+
+	"encoding/json"
+	"flag"
+	"io"
+	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
-	"github.com/bradleyfalzon/ghinstallation/v2"
 	"github.com/google/go-github/v88/github"
 )
 
 type repository struct {
-	Installation int64  `json:"installation_id"`
-	Token        string `json:"token"`
+	Installation int64
+	Token        string
 	client       *github.Client
 	owner, name  string
 	mu           sync.Mutex
@@ -35,45 +31,23 @@ type server struct {
 }
 
 func main() {
-	id, err := strconv.ParseInt(os.Getenv("GITHUB_APP_ID"), 10, 64)
-	if err != nil || id <= 0 {
-		log.Fatal("invalid GITHUB_APP_ID")
-	}
-	s := server{appID: id, secret: os.Getenv("WEBHOOK_SECRET"), check: os.Getenv("CHECK_NAME"), label: os.Getenv("BUTTON_LABEL")}
-	if s.check == "" {
-		s.check = "Manual approval"
-	}
-	if s.label == "" {
-		s.label = "Approve"
-	}
-	if len(s.secret) < 32 || utf8.RuneCountInString(s.label) > 20 {
-		log.Fatal("check WEBHOOK_SECRET and BUTTON_LABEL lengths")
-	}
-	apps, err := ghinstallation.NewAppsTransportKeyFromFile(http.DefaultTransport, id, os.Getenv("PRIVATE_KEY_FILE"))
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+	path := flag.String("config", "config.toml", "TOML configuration path")
+	flag.Parse()
+	c, err := readConfig(*path)
 	if err != nil {
-		log.Fatal("cannot load GitHub App key")
+		slog.Error("startup failed", "error", err)
+		os.Exit(1)
 	}
-	data, err := os.ReadFile(os.Getenv("REPOSITORIES_FILE"))
-	if err != nil || json.Unmarshal(data, &s.repos) != nil || len(s.repos) == 0 {
-		log.Fatal("cannot load REPOSITORIES_FILE")
-	}
-	valid := regexp.MustCompile(`^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$`)
-	for full, repo := range s.repos {
-		if !valid.MatchString(full) || repo == nil || repo.Installation <= 0 || len(repo.Token) < 32 {
-			log.Fatal("invalid repository configuration")
-		}
-		repo.owner, repo.name, _ = strings.Cut(full, "/")
-		if repo.name == "." || repo.name == ".." {
-			log.Fatal("invalid repository name")
-		}
-		tr := ghinstallation.NewFromAppsTransport(apps, repo.Installation)
-		repo.client, err = github.NewClient(github.WithHTTPClient(&http.Client{Transport: tr, Timeout: 7 * time.Second}))
-		if err != nil {
-			log.Fatal(err)
-		}
+	s, err := newServer(c)
+	if err != nil {
+		slog.Error("startup failed", "error", err)
+		os.Exit(1)
 	}
 	srv := http.Server{Addr: ":8080", Handler: s.routes(), ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
-	log.Fatal(srv.ListenAndServe())
+	slog.Info("listening", "address", srv.Addr, "repositories", len(s.repos))
+	slog.Error("server stopped", "error", srv.ListenAndServe())
+	os.Exit(1)
 }
 
 func (s *server) routes() http.Handler {
@@ -109,6 +83,7 @@ func (s *server) request(w http.ResponseWriter, r *http.Request) {
 		failure(w, err)
 		return
 	}
+	slog.Info("check requested", "repository", q.Repository, "pr", q.PR, "sha", q.SHA, "conclusion", run.GetConclusion())
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"id": run.GetID(), "conclusion": run.GetConclusion(), "url": run.GetHTMLURL()})
 }
@@ -119,9 +94,8 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(413)
 		return
 	}
-	mac := hmac.New(sha256.New, []byte(s.secret))
-	mac.Write(payload)
-	if !hmac.Equal([]byte(r.Header.Get("X-Hub-Signature-256")), []byte("sha256="+hex.EncodeToString(mac.Sum(nil)))) {
+	if !validSignature(r.Header, payload, []byte(s.secret)) {
+		slog.Warn("invalid webhook signature")
 		w.WriteHeader(401)
 		return
 	}
@@ -145,9 +119,23 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 	}
 	repo.mu.Lock()
 	defer repo.mu.Unlock()
+	audit := slog.With("repository", e.GetRepo().GetFullName(), "check_id", e.GetCheckRun().GetID(), "actor", e.GetSender().GetLogin())
 	if err := s.approve(r.Context(), repo, &e); err != nil {
+		audit.Warn("approval rejected")
 		failure(w, err)
 		return
 	}
+	audit.Info("check approved")
 	w.WriteHeader(204)
+}
+
+// Prefer SHA-256. A malformed or invalid SHA-256 header must never fall back to SHA-1.
+func validSignature(headers http.Header, body, secret []byte) bool {
+	values := headers.Values("X-Hub-Signature-256")
+	prefix := "sha256="
+	if len(values) == 0 {
+		values = headers.Values("X-Hub-Signature")
+		prefix = "sha1="
+	}
+	return len(values) == 1 && strings.HasPrefix(values[0], prefix) && github.ValidateSignature(values[0], body, secret) == nil
 }

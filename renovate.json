@@ -4,6 +4,16 @@
   "semanticCommits": "enabled",
   "postUpdateOptions": ["gomodTidy"],
   "packageRules": [
-    {"matchManagers": ["gomod"], "matchDepTypes": ["golang"], "enabled": true}
-  ]
+    {"matchManagers": ["gomod"], "matchDepTypes": ["golang"], "enabled": true},
+    {
+      "matchPackageNames": ["*"],
+      "groupName": "all dependencies",
+      "groupSlug": "all-dependencies",
+      "separateMajorMinor": false,
+      "separateMinorPatch": false,
+      "separateMultipleMajor": false,
+      "separateMultipleMinor": false
+    }
+  ],
+  "vulnerabilityAlerts": {"groupName": null}
 }

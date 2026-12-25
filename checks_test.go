@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/hmac"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -20,6 +21,11 @@ type object = map[string]any
 var headSHA = strings.Repeat("a", 40)
 
 type fixture struct {
+	runs                                  map[string]object
+	author                                int
+	rules                                 []object
+	protection                            object
+	ruleStatus, classicStatus             int
 	t                                     *testing.T
 	handler                               http.Handler
 	run                                   object
@@ -28,22 +34,40 @@ type fixture struct {
 }
 
 func setup(t *testing.T) *fixture {
-	f := &fixture{t: t, head: headSHA, base: strings.Repeat("b", 40), permission: "write", state: "open", source: "org/demo"}
+	f := &fixture{t: t, runs: make(map[string]object), author: 99, rules: []object{}, classicStatus: 404, protection: object{"message": "Branch not protected"}, head: headSHA, base: strings.Repeat("b", 40), permission: "write", state: "open", source: "org/demo"}
 	match := mock.WithRequestMatchHandler
 	httpClient := mock.NewMockedHTTPClient(
+		match(mock.GetReposRulesBranchesByOwnerByRepoByBranch, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/repos/org/demo/rules/branches/release" {
+				t.Errorf("wrong rules path %s", r.URL.Path)
+			}
+			if f.ruleStatus != 0 {
+				w.WriteHeader(f.ruleStatus)
+			}
+			json.NewEncoder(w).Encode(f.rules)
+		})),
+		match(mock.GetReposBranchesProtectionByOwnerByRepoByBranch, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/repos/org/demo/branches/release/protection" {
+				t.Errorf("wrong protection path %s", r.URL.Path)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(f.classicStatus)
+			json.NewEncoder(w).Encode(f.protection)
+		})),
 		match(mock.GetReposPullsByOwnerByRepoByPullNumber, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/repos/org/demo/pulls/7" {
 				t.Errorf("wrong PR %s", r.URL.Path)
 			}
-			json.NewEncoder(w).Encode(object{"state": f.state, "head": object{"sha": f.head, "repo": object{"full_name": f.source}}, "base": object{"sha": f.base}})
+			json.NewEncoder(w).Encode(object{"user": object{"id": f.author}, "state": f.state, "head": object{"sha": f.head, "repo": object{"full_name": f.source}}, "base": object{"sha": f.base, "ref": "release"}})
 		})),
 		match(mock.GetReposCommitsCheckRunsByOwnerByRepoByRef, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Query().Get("check_name") != "Manual approval" || r.URL.Query().Get("app_id") != "10" || !strings.Contains(r.URL.Path, headSHA) {
+			if r.URL.Query().Get("check_name") != "Manual approval" || r.URL.Query().Get("app_id") != "10" {
 				t.Errorf("unexpected lookup %s", r.URL)
 			}
 			runs := []object{}
-			if f.run != nil {
-				runs = append(runs, f.run)
+			sha := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/repos/org/demo/commits/"), "/check-runs")
+			if current := f.runs[sha]; current != nil {
+				runs = append(runs, current)
 			}
 			json.NewEncoder(w).Encode(object{"total_count": len(runs), "check_runs": runs})
 		})),
@@ -72,11 +96,12 @@ func setup(t *testing.T) *fixture {
 func (f *fixture) write(w http.ResponseWriter, r *http.Request) {
 	f.writes++
 	if r.Method == "POST" {
-		if f.run != nil {
+		if f.runs[f.head] != nil {
 			f.t.Error("duplicate check")
 		}
-		f.run = object{"id": 30, "app": object{"id": 10}}
-	} else if r.URL.Path != "/repos/org/demo/check-runs/30" {
+		f.run = object{"id": 30 + len(f.runs), "app": object{"id": 10}}
+		f.runs[f.head] = f.run
+	} else if r.URL.Path != fmt.Sprintf("/repos/org/demo/check-runs/%v", f.run["id"]) {
 		f.t.Errorf("unexpected update %s", r.URL.Path)
 	}
 	if err := json.NewDecoder(r.Body).Decode(&f.run); err != nil {
@@ -118,7 +143,7 @@ func (f *fixture) click() object {
 	}
 	return object{"action": "requested_action", "sender": object{"login": "alex", "id": 42, "type": "User"},
 		"repository": object{"full_name": "org/demo"}, "installation": object{"id": 20},
-		"check_run":        object{"app": object{"id": 10}, "id": 30, "head_sha": headSHA, "external_id": f.run["external_id"]},
+		"check_run":        object{"app": object{"id": 10}, "id": f.run["id"], "head_sha": f.run["head_sha"], "external_id": f.run["external_id"]},
 		"requested_action": object{"identifier": action["identifier"]}}
 }
 
@@ -232,5 +257,115 @@ func TestBaseRefresh(t *testing.T) {
 	f.post("/webhook", f.click(), "secret", 204)
 	if f.writes != 4 {
 		t.Fatal(f.writes)
+	}
+}
+
+func TestSelfApproval(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		want   int
+		change func(*fixture)
+	}{
+		{"unprotected", 204, func(f *fixture) {}},
+		{"PR required without reviewers", 204, func(f *fixture) { f.rules = []object{prRule(0)} }},
+		{"required approval", 403, func(f *fixture) { f.rules = []object{prRule(0), prRule(1)} }},
+		{"code owners", 403, func(f *fixture) {
+			rule := prRule(0)
+			rule["parameters"].(object)["require_code_owner_review"] = true
+			f.rules = []object{rule}
+		}},
+		{"last push", 403, func(f *fixture) {
+			rule := prRule(0)
+			rule["parameters"].(object)["require_last_push_approval"] = true
+			f.rules = []object{rule}
+		}},
+		{"classic", 403, func(f *fixture) {
+			f.classicStatus = 200
+			f.protection = object{"required_pull_request_reviews": object{"required_approving_review_count": 1}}
+		}},
+		{"classic without reviews", 204, func(f *fixture) { f.classicStatus = 200; f.protection = object{"required_pull_request_reviews": nil} }},
+		{"another writer", 204, func(f *fixture) { f.author = 99; f.rules = []object{prRule(1)}; f.classicStatus = 403 }},
+		{"unknown author", 409, func(f *fixture) { f.author = 0 }},
+		{"rules unavailable", 502, func(f *fixture) { f.ruleStatus = 503 }},
+		{"access denied", 502, func(f *fixture) { f.classicStatus = 403 }},
+		{"ambiguous 404", 502, func(f *fixture) { f.protection = object{"message": "Not Found"} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t)
+			f.author = 42
+			f.post("/v1/checks", plan("review"), "token", 200)
+			tc.change(f)
+			f.post("/webhook", f.click(), "secret", tc.want)
+			if (f.run["conclusion"] == "success") != (tc.want == 204) {
+				t.Fatal(f.run)
+			}
+		})
+	}
+}
+
+func prRule(count int) object {
+	return object{"type": "pull_request", "parameters": object{"required_approving_review_count": count}}
+}
+
+func TestNewCommitNeedsApproval(t *testing.T) {
+	for _, size := range []int{40, 64} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			f := setup(t)
+			f.head = strings.Repeat("a", size)
+			f.base = strings.Repeat("b", size)
+			q := plan("same summary")
+			q["sha"] = f.head
+			f.post("/v1/checks", q, "token", 200)
+			old := f.click()
+			f.post("/webhook", old, "secret", 204)
+			previous := f.run
+			f.head = strings.Repeat("c", size)
+			f.post("/v1/checks", q, "token", 409)
+			q["sha"] = f.head
+			f.post("/v1/checks", q, "token", 200)
+			f.post("/webhook", old, "secret", 409)
+			if previous["conclusion"] != "success" || previous["id"] == f.run["id"] || f.run["head_sha"] != f.head || f.run["conclusion"] != "action_required" {
+				t.Fatal("new commit must have a separate blocking check")
+			}
+			f.post("/webhook", f.click(), "secret", 204)
+		})
+	}
+}
+
+func TestWebhookSignatures(t *testing.T) {
+	payload, key := []byte("payload"), []byte("key")
+	legacy := hmac.New(sha1.New, key)
+	legacy.Write(payload)
+	modern := hmac.New(sha256.New, key)
+	modern.Write(payload)
+	a := fmt.Sprintf("sha1=%x", legacy.Sum(nil))
+	b := fmt.Sprintf("sha256=%x", modern.Sum(nil))
+	for _, tc := range []struct {
+		name           string
+		legacy, modern []string
+		want           bool
+	}{
+		{"missing", nil, nil, false},
+		{"legacy", []string{a}, nil, true},
+		{"modern", nil, []string{b}, true},
+		{"both", []string{a}, []string{b}, true},
+		{"invalid legacy", []string{"sha1=bad"}, nil, false},
+		{"invalid modern", []string{a}, []string{"sha256=bad"}, false},
+		{"empty modern", []string{a}, []string{""}, false},
+		{"wrong algorithm", nil, []string{a}, false},
+		{"duplicate", nil, []string{b, b}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := http.Header{}
+			for _, v := range tc.legacy {
+				h.Add("X-Hub-Signature", v)
+			}
+			for _, v := range tc.modern {
+				h.Add("X-Hub-Signature-256", v)
+			}
+			if validSignature(h, payload, key) != tc.want || validSignature(h, []byte("changed"), key) {
+				t.Error("unexpected signature validation")
+			}
+		})
 	}
 }

@@ -5,7 +5,7 @@ ENV CGO_ENABLED=0
 COPY go.mod go.sum ./
 RUN go mod download
 
-COPY *.go ./
+COPY *.go config.example.toml ./
 RUN go test ./... && go build -trimpath -ldflags="-s -w" -o /github-app .
 
 FROM gcr.io/distroless/static-debian13:nonroot

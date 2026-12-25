@@ -2,11 +2,11 @@
 
 A trusted workflow submits a review summary. The app creates a blocking **Manual approval** check on the pull request's head commit. A contributor opens **Checks**, selects the check and clicks **Approve**. The app records the GitHub login in the result.
 
-GitHub must identify the contributor as a user with write access or higher. The PR author can approve. An automated browser signed into an eligible account can also click. The service has no approval API for callers.
+GitHub must identify the contributor as a user with write access or higher. The PR author can approve only when the target branch allows merging without an independent review. An automated browser signed into an eligible account can also click. The service has no approval API for callers.
 
 ## Set up GitHub
 
-1. Register a GitHub App with **Checks** read and write, **Pull requests** read and **Metadata** read. Subscribe to **Check run** events. Set the HTTPS webhook URL to `/webhook`, choose JSON and configure a random webhook secret.
+1. Register a GitHub App with **Checks** read and write, **Pull requests** read, **Metadata** read and **Administration** read. Subscribe to **Check run** events. Set the HTTPS webhook URL to `/webhook`, choose JSON and configure a random webhook secret.
 2. Install it on the target repositories. Record the app ID and installation ID, and generate an app private key.
 3. After the first check appears, require **Manual approval** in the protected branch rules. Select this app as the expected source and require branches to be up to date. Anyone who can bypass or change the rules can bypass review.
 
@@ -14,29 +14,37 @@ GitHub must identify the contributor as a user with write access or higher. The 
 
 Run one replica of `ghcr.io/richardsamuels/github-app:sha-<full-commit-sha>` behind TLS. Avoid overlapping replicas during updates. The app serializes requests per repository in memory and stores review state in GitHub. It listens on port 8080. Use `GET /healthz` for liveness.
 
-| Environment variable | Value |
-| --- | --- |
-| `GITHUB_APP_ID` | Numeric GitHub App ID |
-| `PRIVATE_KEY_FILE` | Path to the mounted PEM key |
-| `WEBHOOK_SECRET` | GitHub webhook secret, at least 32 bytes |
-| `REPOSITORIES_FILE` | Path to the mounted JSON file below |
-| `CHECK_NAME` | Defaults to `Manual approval` |
-| `BUTTON_LABEL` | Defaults to `Approve`, up to 20 characters |
+Copy [config.example.toml](config.example.toml) to `config.toml`. The service reads it from its working directory. To use another path, pass `-config /etc/github-app/config.toml` as the container arguments.
 
-Use the exact repository name and generate a separate random token for each repository with `openssl rand -hex 32`. Mount both files read-only and make them readable by the non-root container user. Restart after rotating credentials.
+```toml
+app_id = 12345
+private_key_file = "/run/secrets/github-app.pem"
+webhook_secret_file = "/run/secrets/webhook"
+check_name = "Manual approval"
+button_label = "Approve"
 
-```json
-{
-  "owner/repo": {
-    "installation_id": 12345,
-    "token": "<replace with a random repository token>"
-  }
-}
+[repositories."owner/repo"]
+installation_id = 67890
+token_file = "/run/secrets/owner-repo-token"
 ```
+
+Add one table per repository using its exact GitHub name. The check name and button label are optional. The example shows their defaults. Keep the button label within 20 characters.
+
+Mount the app key, webhook secret and repository tokens read-only where the container user can read them. Generate each token and the webhook secret separately with `openssl rand -hex 32`. Each secret file must contain at least 32 bytes. The app strips trailing line endings. Restart after changing configuration or credentials.
+
+The app writes JSON logs to stderr. It verifies [GitHub webhook signatures](https://docs.github.com/en/webhooks/webhook-events-and-payloads#delivery-headers) using SHA-256 when present. It accepts the legacy SHA-1 signature only when the SHA-256 header is absent.
+
+## Self-approval
+
+When the author clicks, the app checks [active branch rules](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch) and [classic branch protection](https://docs.github.com/en/rest/branches/branch-protection#get-branch-protection) on the PR's target branch. Reading classic protection requires **Administration** read.
+
+Requiring a PR with zero approvals still permits self-approval. A positive approval count, required code owner or team review, or required approval of the last push blocks it. The app treats file-specific reviewer requirements as branch-wide. If GitHub cannot confirm the policy, another writer must approve. A successful check leaves GitHub's own PR review requirements in effect.
 
 ## Request review
 
-Keep `POST /v1/checks` private to trusted callers. Run the caller on every new head commit and whenever the base or plan changes. Never expose the token to code from a pull request. Send the PR head SHA, even when CI checks out a synthetic merge commit.
+Keep `POST /v1/checks` private to trusted callers. Run the caller on every new head commit and whenever the base or plan changes. Never expose the token to code from a pull request. Send the full lowercase PR head SHA (40 or 64 hexadecimal characters), even when CI checks out a synthetic merge commit.
+
+A new commit needs a fresh approval. GitHub keeps the old check on its original commit. The required check stays missing on the new commit until the caller submits it. Returning to a previously approved SHA with an identical base and summary can reuse its approval.
 
 ```sh
 curl --fail-with-body "$APP_URL/v1/checks" \
@@ -56,4 +64,4 @@ The app accepts open, same-repository PRs. GitHub scopes checks to commits, so a
 
 ## Development
 
-Run `make test` for the offline suite. It uses [go-github-mock](https://github.com/migueleliasweb/go-github-mock) to exercise GitHub requests and signed webhook handling. Run `make build` to test inside Docker and build the non-root image. On matching pushes to master, CI publishes `latest` and `sha-<full-commit-sha>` to GHCR. Renovate handles routine dependency updates.
+Run `make test` for the offline suite. It uses [go-github-mock](https://github.com/migueleliasweb/go-github-mock) to exercise GitHub requests and signed webhook handling. Run `make build` to test inside Docker and build and verify the non-root distroless image. The image test checks for shells and reads the JSON startup error produced without configuration. On matching pushes to master, CI publishes `latest` and `sha-<full-commit-sha>` to GHCR. Renovate groups routine dependency updates into one PR, including major releases. Vulnerability fixes stay separate. Run `make test-renovate` to validate the configuration.

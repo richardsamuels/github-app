@@ -3,6 +3,7 @@ module github.com/richardsamuels/github-app
 go 1.27.5
 
 require (
+	github.com/BurntSushi/toml v1.6.0
 	github.com/bradleyfalzon/ghinstallation/v2 v2.19.0
 	github.com/google/go-github/v88 v88.0.0
 	github.com/migueleliasweb/go-github-mock v1.5.0

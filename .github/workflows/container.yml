@@ -4,6 +4,7 @@ on:
   pull_request:
     paths: &container_paths
       - '**/*.go'
+      - config.example.toml
       - go.mod
       - go.sum
       - Dockerfile

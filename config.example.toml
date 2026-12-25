@@ -1,0 +1,9 @@
+app_id = 12345
+private_key_file = "/run/secrets/github-app.pem"
+webhook_secret_file = "/run/secrets/webhook"
+check_name = "Manual approval"
+button_label = "Approve"
+
+[repositories."owner/repo"]
+installation_id = 67890
+token_file = "/run/secrets/owner-repo-token"
