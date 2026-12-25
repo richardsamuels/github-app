@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,6 +24,7 @@ func TestConfig(t *testing.T) {
 private_key_file="/key"
 webhook_secret_file="/secret"
 [repositories."org/project"]
+repository_id=101
 installation_id=42
 token_file="/token"
 `
@@ -33,6 +35,12 @@ token_file="/token"
 		{"defaults", data, true},
 		{"custom", "check_name='Change review'\nbutton_label='Allow'\n" + data, true},
 		{"unknown", data + "typo=true", false},
+		{"missing ID", strings.ReplaceAll(data, "repository_id=101", ""), false},
+		{"duplicate ID", data + `[repositories."org/other"]
+repository_id=101
+installation_id=42
+token_file="/another"
+`, false},
 		{"missing token", strings.ReplaceAll(data, "/token", ""), false},
 		{"invalid repo", strings.ReplaceAll(data, "org/project", "org/.."), false},
 		{"invalid label", "button_label='this is too long for a button'\n" + data, false},
@@ -66,5 +74,38 @@ func TestSecretFiles(t *testing.T) {
 		if size < 32 && err == nil || size >= 32 && (err != nil || got != value) {
 			t.Errorf("unexpected result for %d bytes", size)
 		}
+	}
+}
+
+func TestInstallationTokenScope(t *testing.T) {
+	for _, tc := range []struct {
+		classic bool
+		want    string
+	}{
+		{false, `{"repository_ids":[101],"permissions":{"checks":"write","metadata":"read","pull_requests":"read"}}`},
+		{true, `{"repository_ids":[101],"permissions":{"administration":"read","metadata":"read"}}`},
+	} {
+		got, err := json.Marshal(tokenScope(101, tc.classic))
+		if err != nil || string(got) != tc.want {
+			t.Errorf("unexpected token scope %s: %v", got, err)
+		}
+	}
+}
+
+func TestSharedSecretRejected(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shared")
+	if err := os.WriteFile(path, []byte(strings.Repeat("x", 32)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := readConfig("config.example.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Secret = path
+	entry := c.Repos["owner/repo"]
+	entry.Token = path
+	c.Repos["owner/repo"] = entry
+	if _, err := newServer(c); err == nil || !strings.Contains(err.Error(), "unique") {
+		t.Fatal("reused secret must fail startup")
 	}
 }

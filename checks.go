@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/go-github/v88/github"
 )
@@ -22,6 +23,28 @@ var (
 )
 
 func failure(w http.ResponseWriter, err error) {
+	var primary *github.RateLimitError
+	var secondary *github.AbuseRateLimitError
+	var delay time.Duration
+	switch {
+	case errors.As(err, &primary):
+		delay = time.Until(primary.Rate.Reset.Time)
+	case errors.As(err, &secondary):
+		delay = secondary.GetRetryAfter()
+	default:
+		writeFailure(w, err)
+		return
+	}
+	if delay <= 0 {
+		delay = time.Minute
+	}
+	seconds := int((delay + time.Second - 1) / time.Second)
+	slog.Warn("GitHub rate limit", "retry_after_seconds", seconds)
+	w.Header().Set("Retry-After", strconv.Itoa(seconds))
+	http.Error(w, "GitHub rate limit", http.StatusTooManyRequests)
+}
+
+func writeFailure(w http.ResponseWriter, err error) {
 	switch err {
 	case stale:
 		http.Error(w, err.Error(), 409)
@@ -37,6 +60,9 @@ func (r *repository) base(ctx context.Context, pr int, sha string, approver int6
 	p, _, err := r.client.PullRequests.Get(ctx, r.owner, r.name, pr)
 	if err != nil {
 		return "", err
+	}
+	if p.GetBase().GetRepo().GetID() != r.ID || p.GetHead().GetRepo().GetID() != r.ID {
+		return "", stale
 	}
 	if p.GetState() != "open" || p.GetHead().GetSHA() != sha || !strings.EqualFold(p.GetHead().GetRepo().GetFullName(), r.owner+"/"+r.name) || !validCommitID.MatchString(p.GetBase().GetSHA()) {
 		return "", stale

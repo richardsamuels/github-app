@@ -2,13 +2,12 @@ package main
 
 import (
 	"crypto/hmac"
-	"os"
-
 	"encoding/json"
 	"flag"
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +16,10 @@ import (
 )
 
 type repository struct {
+	ID           int64
+	protection   *github.Client
+	deliveries   [256]string
+	next         int
 	Installation int64
 	Token        string
 	client       *github.Client
@@ -72,7 +75,8 @@ func (s *server) request(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	repo := s.repos[q.Repository]
-	if repo == nil || !hmac.Equal([]byte(r.Header.Get("Authorization")), []byte("Bearer "+repo.Token)) {
+	if repo == nil || len(r.Header.Values("Authorization")) != 1 || !hmac.Equal([]byte(r.Header.Get("Authorization")), []byte("Bearer "+repo.Token)) {
+		slog.Warn("request authentication failed", "peer", r.RemoteAddr)
 		w.WriteHeader(401)
 		return
 	}
@@ -95,7 +99,7 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !validSignature(r.Header, payload, []byte(s.secret)) {
-		slog.Warn("invalid webhook signature")
+		slog.Warn("invalid webhook signature", "peer", r.RemoteAddr)
 		w.WriteHeader(401)
 		return
 	}
@@ -112,19 +116,36 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
 		return
 	}
+	delivery := github.DeliveryID(r)
+	if delivery == "" || len(delivery) > 128 || len(r.Header.Values("X-GitHub-Delivery")) != 1 {
+		w.WriteHeader(400)
+		return
+	}
+	audit := slog.With("delivery", delivery, "repository_id", e.GetRepo().GetID(), "installation_id", e.GetInstallation().GetID(), "actor_id", e.GetSender().GetID(), "check_id", e.GetCheckRun().GetID())
 	repo := s.repos[e.GetRepo().GetFullName()]
-	if repo == nil || repo.Installation != e.GetInstallation().GetID() || e.GetCheckRun().GetApp().GetID() != s.appID || e.GetSender().GetType() != "User" || e.GetSender().GetID() <= 0 || e.GetSender().GetLogin() == "" {
+	if repo == nil || repo.ID != e.GetRepo().GetID() || repo.Installation != e.GetInstallation().GetID() || e.GetCheckRun().GetApp().GetID() != s.appID || e.GetSender().GetType() != "User" || e.GetSender().GetID() <= 0 || e.GetSender().GetLogin() == "" {
+		audit.Warn("unauthorized webhook")
 		w.WriteHeader(403)
 		return
 	}
 	repo.mu.Lock()
 	defer repo.mu.Unlock()
-	audit := slog.With("repository", e.GetRepo().GetFullName(), "check_id", e.GetCheckRun().GetID(), "actor", e.GetSender().GetLogin())
+	// Remember successful deliveries only. Failed requests can be redelivered.
+	// The check's current state and nonce remain authoritative after a restart.
+	for _, id := range repo.deliveries {
+		if id == delivery {
+			audit.Info("duplicate delivery")
+			w.WriteHeader(204)
+			return
+		}
+	}
 	if err := s.approve(r.Context(), repo, &e); err != nil {
 		audit.Warn("approval rejected")
 		failure(w, err)
 		return
 	}
+	repo.deliveries[repo.next] = delivery
+	repo.next = (repo.next + 1) % len(repo.deliveries)
 	audit.Info("check approved")
 	w.WriteHeader(204)
 }

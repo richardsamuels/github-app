@@ -6,8 +6,10 @@ GitHub must identify the contributor as a user with write access or higher. The 
 
 ## Set up GitHub
 
+Follow the [security checklist](SECURITY.md) before enabling a required check.
+
 1. Register a GitHub App with **Checks** read and write, **Pull requests** read, **Metadata** read and **Administration** read. Subscribe to **Check run** events. Set the HTTPS webhook URL to `/webhook`, choose JSON and configure a random webhook secret.
-2. Install it on the target repositories. Record the app ID and installation ID, and generate an app private key.
+2. Install it on the target repositories. Record the app ID, installation ID and each repository ID. Use `gh api repos/OWNER/REPO --jq .id` for the repository ID. Generate an app private key.
 3. After the first check appears, require **Manual approval** in the protected branch rules. Select this app as the expected source and require branches to be up to date. Anyone who can bypass or change the rules can bypass review.
 
 ## Run the service
@@ -24,13 +26,14 @@ check_name = "Manual approval"
 button_label = "Approve"
 
 [repositories."owner/repo"]
+repository_id = 123456789
 installation_id = 67890
 token_file = "/run/secrets/owner-repo-token"
 ```
 
 Add one table per repository using its exact GitHub name. The check name and button label are optional. The example shows their defaults. Keep the button label within 20 characters.
 
-Mount the app key, webhook secret and repository tokens read-only where the container user can read them. Generate each token and the webhook secret separately with `openssl rand -hex 32`. Each secret file must contain at least 32 bytes. The app strips trailing line endings. Restart after changing configuration or credentials.
+Mount the app key, webhook secret and repository tokens read-only where the container user can read them. Generate each token and the webhook secret separately with `openssl rand -hex 32`. Each secret file must contain a distinct value of at least 32 bytes. The app strips trailing line endings. Restart after changing configuration or credentials.
 
 The app writes JSON logs to stderr. It verifies [GitHub webhook signatures](https://docs.github.com/en/webhooks/webhook-events-and-payloads#delivery-headers) with the Go client's HMAC verifier. GitHub documents SHA-256 and legacy SHA-1. For compatibility, the app also accepts SHA-512. It checks `X-Hub-Signature-512`, `X-Hub-Signature-256` and `X-Hub-Signature` in that order. Only the first present header counts. Invalid or duplicate values fail verification.
 

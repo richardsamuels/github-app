@@ -5,5 +5,6 @@ check_name = "Manual approval"
 button_label = "Approve"
 
 [repositories."owner/repo"]
+repository_id = 123456789
 installation_id = 67890
 token_file = "/run/secrets/owner-repo-token"

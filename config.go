@@ -22,6 +22,7 @@ type config struct {
 	Check  string `toml:"check_name"`
 	Label  string `toml:"button_label"`
 	Repos  map[string]struct {
+		ID           int64  `toml:"repository_id"`
 		Installation int64  `toml:"installation_id"`
 		Token        string `toml:"token_file"`
 	} `toml:"repositories"`
@@ -43,11 +44,13 @@ func readConfig(path string) (config, error) {
 		return config{}, errors.New("invalid check_name or button_label")
 	}
 	valid := regexp.MustCompile(`^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$`)
+	ids := map[int64]bool{}
 	for full, entry := range c.Repos {
 		_, name, _ := strings.Cut(full, "/")
-		if !valid.MatchString(full) || name == "." || name == ".." || entry.Installation <= 0 || entry.Token == "" {
+		if !valid.MatchString(full) || name == "." || name == ".." || entry.ID <= 0 || ids[entry.ID] || entry.Installation <= 0 || entry.Token == "" {
 			return config{}, fmt.Errorf("invalid repository configuration for %q", full)
 		}
+		ids[entry.ID] = true
 	}
 	return c, nil
 }
@@ -69,23 +72,56 @@ func newServer(c config) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
-	apps, err := ghinstallation.NewAppsTransportKeyFromFile(http.DefaultTransport, c.AppID, c.Key)
-	if err != nil {
-		return nil, errors.New("cannot load GitHub App key")
-	}
+	used := map[string]bool{secret: true}
 	s := &server{appID: c.AppID, secret: secret, check: c.Check, label: c.Label, repos: make(map[string]*repository)}
 	for full, entry := range c.Repos {
 		token, err := readSecret(entry.Token)
 		if err != nil {
 			return nil, err
 		}
-		tr := ghinstallation.NewFromAppsTransport(apps, entry.Installation)
-		client, err := github.NewClient(github.WithHTTPClient(&http.Client{Transport: tr, Timeout: 7 * time.Second}))
+		if used[token] {
+			return nil, errors.New("each repository token and the webhook secret must be unique")
+		}
+		used[token] = true
+		client, err := installationClient(c, entry.Installation, entry.ID, false)
+		if err != nil {
+			return nil, err
+		}
+		protection, err := installationClient(c, entry.Installation, entry.ID, true)
 		if err != nil {
 			return nil, err
 		}
 		owner, name, _ := strings.Cut(full, "/")
-		s.repos[full] = &repository{Installation: entry.Installation, Token: token, client: client, owner: owner, name: name}
+		s.repos[full] = &repository{ID: entry.ID, Installation: entry.Installation, Token: token, client: client, protection: protection, owner: owner, name: name}
 	}
 	return s, nil
+}
+
+// Limit Administration read to classic branch protection lookups. Each
+// transport caches its own token and refreshes it before expiration.
+func tokenScope(id int64, classic bool) *github.InstallationTokenOptions {
+	permissions := &github.InstallationPermissions{Metadata: github.Ptr("read")}
+	if classic {
+		permissions.Administration = github.Ptr("read")
+	} else {
+		permissions.Checks = github.Ptr("write")
+		permissions.PullRequests = github.Ptr("read")
+	}
+	return &github.InstallationTokenOptions{RepositoryIDs: []int64{id}, Permissions: permissions}
+}
+
+func installationClient(c config, installation, id int64, classic bool) (*github.Client, error) {
+	apps, err := ghinstallation.NewAppsTransportKeyFromFile(http.DefaultTransport, c.AppID, c.Key)
+	if err != nil {
+		return nil, errors.New("cannot load GitHub App key")
+	}
+	tr := ghinstallation.NewFromAppsTransport(apps, installation)
+	tr.InstallationTokenOptions = tokenScope(id, classic)
+	client := &http.Client{Transport: tr, Timeout: 7 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme != "https" || req.URL.Host != "api.github.com" || len(via) >= 5 {
+			return errors.New("unexpected GitHub API redirect")
+		}
+		return nil
+	}}
+	return github.NewClient(github.WithHTTPClient(client))
 }

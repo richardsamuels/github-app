@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-github/v88/github"
 	"github.com/migueleliasweb/go-github-mock/src/mock"
@@ -22,6 +23,8 @@ type object = map[string]any
 var headSHA = strings.Repeat("a", 40)
 
 type fixture struct {
+	repoID                                int
+	delivery                              string
 	runs                                  map[string]object
 	author                                int
 	rules                                 []object
@@ -35,7 +38,7 @@ type fixture struct {
 }
 
 func setup(t *testing.T) *fixture {
-	f := &fixture{t: t, runs: make(map[string]object), author: 99, rules: []object{}, classicStatus: 404, protection: object{"message": "Branch not protected"}, head: headSHA, base: strings.Repeat("b", 40), permission: "write", state: "open", source: "org/demo"}
+	f := &fixture{t: t, repoID: 101, runs: make(map[string]object), author: 99, rules: []object{}, classicStatus: 404, protection: object{"message": "Branch not protected"}, head: headSHA, base: strings.Repeat("b", 40), permission: "write", state: "open", source: "org/demo"}
 	match := mock.WithRequestMatchHandler
 	httpClient := mock.NewMockedHTTPClient(
 		match(mock.GetReposRulesBranchesByOwnerByRepoByBranch, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -59,7 +62,7 @@ func setup(t *testing.T) *fixture {
 			if r.URL.Path != "/repos/org/demo/pulls/7" {
 				t.Errorf("wrong PR %s", r.URL.Path)
 			}
-			json.NewEncoder(w).Encode(object{"user": object{"id": f.author}, "state": f.state, "head": object{"sha": f.head, "repo": object{"full_name": f.source}}, "base": object{"sha": f.base, "ref": "release"}})
+			json.NewEncoder(w).Encode(object{"user": object{"id": f.author}, "state": f.state, "head": object{"sha": f.head, "repo": object{"id": f.repoID, "full_name": f.source}}, "base": object{"sha": f.base, "ref": "release", "repo": object{"id": f.repoID}}})
 		})),
 		match(mock.GetReposCommitsCheckRunsByOwnerByRepoByRef, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Query().Get("check_name") != "Manual approval" || r.URL.Query().Get("app_id") != "10" {
@@ -89,7 +92,7 @@ func setup(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := server{appID: 10, secret: "secret", check: "Manual approval", label: "Approve", repos: map[string]*repository{"org/demo": {Installation: 20, Token: "token", client: client, owner: "org", name: "demo"}}}
+	s := server{appID: 10, secret: "secret", check: "Manual approval", label: "Approve", repos: map[string]*repository{"org/demo": {ID: 101, protection: client, Installation: 20, Token: "token", client: client, owner: "org", name: "demo"}}}
 	f.handler = s.routes()
 	return f
 }
@@ -123,6 +126,11 @@ func (f *fixture) post(path string, body object, key string, want int) {
 		h.Write(data)
 		req.Header.Set("X-Hub-Signature-256", fmt.Sprintf("sha256=%x", h.Sum(nil)))
 		req.Header.Set("X-GitHub-Event", "check_run")
+		id := f.delivery
+		if id == "" {
+			id = fmt.Sprint(f.writes)
+		}
+		req.Header.Set("X-GitHub-Delivery", id)
 	} else {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
@@ -143,7 +151,7 @@ func (f *fixture) click() object {
 		f.t.Fatal(f.run)
 	}
 	return object{"action": "requested_action", "sender": object{"login": "alex", "id": 42, "type": "User"},
-		"repository": object{"full_name": "org/demo"}, "installation": object{"id": 20},
+		"repository": object{"id": 101, "full_name": "org/demo"}, "installation": object{"id": 20},
 		"check_run":        object{"app": object{"id": 10}, "id": f.run["id"], "head_sha": f.run["head_sha"], "external_id": f.run["external_id"]},
 		"requested_action": object{"identifier": action["identifier"]}}
 }
@@ -181,6 +189,8 @@ func TestDenied(t *testing.T) {
 		{"wrong account", 403, func(f *fixture, e object) { e["sender"].(object)["id"] = 43 }},
 		{"another installation", 403, func(f *fixture, e object) { e["installation"].(object)["id"] = 21 }},
 		{"another app", 403, func(f *fixture, e object) { e["check_run"].(object)["app"] = object{"id": 11} }},
+		{"different repository ID", 403, func(f *fixture, e object) { e["repository"].(object)["id"] = 102 }},
+		{"reused repository name", 409, func(f *fixture, e object) { f.repoID = 102 }},
 		{"another repo", 403, func(f *fixture, e object) { e["repository"].(object)["full_name"] = "org/other" }},
 		{"old button", 409, func(f *fixture, e object) { e["requested_action"].(object)["identifier"] = strings.Repeat("x", 20) }},
 		{"new head", 409, func(f *fixture, e object) { f.head = f.base }},
@@ -428,5 +438,63 @@ func TestSHA512Header(t *testing.T) {
 				t.Error("unexpected SHA-512 signature result")
 			}
 		})
+	}
+}
+
+func TestRedelivery(t *testing.T) {
+	f := setup(t)
+	f.post("/v1/checks", plan("review"), "token", 200)
+	click := f.click()
+	f.delivery = "same-delivery"
+	f.permission = "unavailable"
+	f.post("/webhook", click, "secret", 502)
+	f.permission = "write"
+	f.post("/webhook", click, "secret", 204)
+	f.post("/webhook", click, "secret", 204)
+	if f.writes != 2 || f.run["conclusion"] != "success" {
+		t.Fatal("expected exactly one approval")
+	}
+	f.delivery = "another-delivery"
+	f.post("/webhook", click, "secret", 409)
+}
+
+func TestDeliveryRequired(t *testing.T) {
+	f := setup(t)
+	f.post("/v1/checks", plan("review"), "token", 200)
+	body, err := json.Marshal(f.click())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mac := hmac.New(sha256.New, []byte("secret"))
+	mac.Write(body)
+	for _, ids := range [][]string{nil, {"one", "two"}, {strings.Repeat("x", 129)}} {
+		req := httptest.NewRequest("POST", "/webhook", bytes.NewReader(body))
+		req.Header.Set("X-GitHub-Event", "check_run")
+		req.Header.Set("X-Hub-Signature-256", fmt.Sprintf("sha256=%x", mac.Sum(nil)))
+		for _, id := range ids {
+			req.Header.Add("X-GitHub-Delivery", id)
+		}
+		res := httptest.NewRecorder()
+		f.handler.ServeHTTP(res, req)
+		if res.Code != 400 || f.writes != 1 {
+			t.Fatal("accepted invalid delivery ID")
+		}
+	}
+}
+
+func TestRateLimits(t *testing.T) {
+	for _, tc := range []struct {
+		err     error
+		seconds string
+	}{
+		{&github.RateLimitError{Rate: github.Rate{Reset: github.Timestamp{Time: time.Now().Add(90 * time.Second)}}}, "90"},
+		{&github.AbuseRateLimitError{RetryAfter: github.Ptr(13 * time.Second)}, "13"},
+		{&github.AbuseRateLimitError{}, "60"},
+	} {
+		res := httptest.NewRecorder()
+		failure(res, tc.err)
+		if res.Code != 429 || res.Header().Get("Retry-After") != tc.seconds {
+			t.Errorf("got %d, retry %s", res.Code, res.Header().Get("Retry-After"))
+		}
 	}
 }

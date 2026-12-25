@@ -52,14 +52,14 @@ func (r *repository) selfApproval(ctx context.Context, branch string) error {
 		}
 	}
 	// Active rulesets and classic protection can apply to the same branch.
-	req, err = r.client.NewRequest(ctx, "GET", prefix+"branches/"+ref+"/protection", nil)
+	req, err = r.protection.NewRequest(ctx, "GET", prefix+"branches/"+ref+"/protection", nil)
 	if err != nil {
 		return err
 	}
 	var protection *struct {
 		Reviews *reviews `json:"required_pull_request_reviews"`
 	}
-	_, err = r.client.Do(req, &protection)
+	_, err = r.protection.Do(req, &protection)
 	var apiErr *github.ErrorResponse
 	if errors.As(err, &apiErr) && apiErr.Response.StatusCode == http.StatusNotFound && apiErr.Message == "Branch not protected" {
 		return nil
