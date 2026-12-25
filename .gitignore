@@ -1,0 +1,6 @@
+/github-app
+/.github/release/node_modules/
+.env
+*.pem
+*.key
+/config.toml
