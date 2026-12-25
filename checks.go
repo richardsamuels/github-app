@@ -107,7 +107,7 @@ func revision(pr int, base, summary string) string {
 	return fmt.Sprintf("v1:%d:%s:%x:", pr, base, summaryDigest)
 }
 
-func (s *server) ensure(ctx context.Context, r *repository, pr int, sha, summary string) (*github.CheckRun, error) {
+func (s *server) publish(ctx context.Context, r *repository, pr int, sha, result, summary string) (*github.CheckRun, error) {
 	base, err := r.base(ctx, pr, sha, 0)
 	if err != nil {
 		return nil, err
@@ -121,21 +121,36 @@ func (s *server) ensure(ctx context.Context, r *repository, pr int, sha, summary
 		if !strings.HasPrefix(run.GetExternalID(), fmt.Sprintf("v1:%d:", pr)) {
 			return nil, stale
 		}
-		if strings.HasPrefix(run.GetExternalID(), prefix) && (run.GetConclusion() == "success" || run.GetConclusion() == "action_required") {
+		// A delayed PR webhook must never reset an existing decision.
+		if result == "" || (strings.HasPrefix(run.GetExternalID(), prefix) && (run.GetConclusion() == result || (result == "action_required" && run.GetConclusion() == "success"))) {
 			return run, nil
 		}
 	}
 	nonce := rand.Text()[:20]
-	body := github.CreateCheckRunOptions{Name: s.check, HeadSHA: sha, ExternalID: github.Ptr(prefix + nonce),
-		Status: github.Ptr("completed"), Conclusion: github.Ptr("action_required"),
-		Output:  &github.CheckRunOutput{Title: github.Ptr(fmt.Sprintf("Review requested for PR #%d", pr)), Summary: &summary},
-		Actions: []*github.CheckRunAction{{Label: s.label, Description: "Approve this revision", Identifier: nonce}},
+	title := fmt.Sprintf("Review requested for PR #%d", pr)
+	body := github.CreateCheckRunOptions{Name: s.check, HeadSHA: sha, ExternalID: github.Ptr(prefix + nonce), Status: github.Ptr("completed"),
+		Output: &github.CheckRunOutput{Title: &title, Summary: &summary}}
+	if result != "" {
+		body.Conclusion = &result
+	}
+	switch result {
+	case "":
+		body.Status = github.Ptr("in_progress")
+		title = "Waiting for Konflate"
+	case "failure":
+		title = "Review unavailable"
+	case "success":
+		title = "No deletions"
+	case "action_required":
+		body.Actions = []*github.CheckRunAction{{Label: s.label, Description: "Approve this revision", Identifier: nonce}}
+	default:
+		return nil, stale
 	}
 	if run != nil {
-		updated, _, err := r.client.Checks.UpdateCheckRun(ctx, r.owner, r.name, run.GetID(), github.UpdateCheckRunOptions{
-			Name: s.check, ExternalID: body.ExternalID, Status: body.Status, Conclusion: body.Conclusion, Output: body.Output, Actions: body.Actions,
-		})
-		return updated, err
+		if body.Actions == nil {
+			body.Actions = []*github.CheckRunAction{}
+		}
+		return r.update(ctx, run.GetID(), map[string]any{"external_id": body.ExternalID, "status": body.Status, "conclusion": body.Conclusion, "output": body.Output, "actions": body.Actions})
 	}
 	created, _, err := r.client.Checks.CreateCheckRun(ctx, r.owner, r.name, body)
 	return created, err
@@ -180,14 +195,30 @@ func (s *server) approve(ctx context.Context, r *repository, e *github.CheckRunE
 		return stale
 	}
 
+	if r.konflate != "" {
+		state, current, err := r.plan(ctx, pr, sha)
+		if err != nil {
+			return err
+		}
+		if state != "action_required" || current != summary {
+			return stale
+		}
+	}
+
 	// go-github omits empty actions. Send the empty array to remove the button.
 	body := map[string]any{"status": "completed", "conclusion": "success", "actions": []any{},
 		"output": map[string]string{"title": "Approved by @" + login, "summary": summary}}
-	path := fmt.Sprintf("repos/%s/%s/check-runs/%d", r.owner, r.name, run.GetID())
+	_, err = r.update(ctx, run.GetID(), body)
+	return err
+}
+
+func (r *repository) update(ctx context.Context, id int64, body map[string]any) (*github.CheckRun, error) {
+	path := fmt.Sprintf("repos/%s/%s/check-runs/%d", r.owner, r.name, id)
 	req, err := r.client.NewRequest(ctx, "PATCH", path, body)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	_, err = r.client.Do(req, nil)
-	return err
+	var updated github.CheckRun
+	_, err = r.client.Do(req, &updated)
+	return &updated, err
 }

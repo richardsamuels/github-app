@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -25,6 +26,7 @@ type config struct {
 		ID           int64  `toml:"repository_id"`
 		Installation int64  `toml:"installation_id"`
 		Token        string `toml:"token_file"`
+		Konflate     string `toml:"konflate_url"`
 	} `toml:"repositories"`
 }
 
@@ -49,6 +51,12 @@ func readConfig(path string) (config, error) {
 		_, name, _ := strings.Cut(full, "/")
 		if !valid.MatchString(full) || name == "." || name == ".." || entry.ID <= 0 || ids[entry.ID] || entry.Installation <= 0 || entry.Token == "" {
 			return config{}, fmt.Errorf("invalid repository configuration for %q", full)
+		}
+		if entry.Konflate != "" {
+			u, err := url.Parse(entry.Konflate)
+			if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "http" && u.Scheme != "https") {
+				return config{}, errors.New("invalid konflate_url")
+			}
 		}
 		ids[entry.ID] = true
 	}
@@ -92,7 +100,7 @@ func newServer(c config) (*server, error) {
 			return nil, err
 		}
 		owner, name, _ := strings.Cut(full, "/")
-		s.repos[full] = &repository{ID: entry.ID, Installation: entry.Installation, Token: token, client: client, protection: protection, owner: owner, name: name}
+		s.repos[full] = &repository{konflate: strings.TrimRight(entry.Konflate, "/"), ID: entry.ID, Installation: entry.Installation, Token: token, client: client, protection: protection, owner: owner, name: name}
 	}
 	return s, nil
 }

@@ -23,6 +23,7 @@ type object = map[string]any
 var headSHA = strings.Repeat("a", 40)
 
 type fixture struct {
+	server                                *server
 	repoID                                int
 	delivery                              string
 	runs                                  map[string]object
@@ -93,6 +94,7 @@ func setup(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	s := server{appID: 10, secret: "secret", check: "Manual approval", label: "Approve", repos: map[string]*repository{"org/demo": {ID: 101, protection: client, Installation: 20, Token: "token", client: client, owner: "org", name: "demo"}}}
+	f.server = &s
 	f.handler = s.routes()
 	return f
 }
@@ -125,7 +127,11 @@ func (f *fixture) post(path string, body object, key string, want int) {
 		h := hmac.New(sha256.New, []byte(key))
 		h.Write(data)
 		req.Header.Set("X-Hub-Signature-256", fmt.Sprintf("sha256=%x", h.Sum(nil)))
-		req.Header.Set("X-GitHub-Event", "check_run")
+		if _, pr := body["pull_request"]; pr {
+			req.Header.Set("X-GitHub-Event", "pull_request")
+		} else {
+			req.Header.Set("X-GitHub-Event", "check_run")
+		}
 		id := f.delivery
 		if id == "" {
 			id = fmt.Sprint(f.writes)
