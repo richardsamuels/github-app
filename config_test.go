@@ -33,6 +33,9 @@ token_file="/token"
 		valid      bool
 	}{
 		{"defaults", data, true},
+		{"skip unpruned", data + "konflate_url='http://konflate:8080'\nskip_approval_when_pruning_disabled=true\n", true},
+		{"skip without URL", data + "skip_approval_when_pruning_disabled=true\n", false},
+		{"skip wrong type", data + "konflate_url='http://konflate:8080'\nskip_approval_when_pruning_disabled='true'\n", false},
 		{"refresh", data + "konflate_url='http://konflate:8080'\nkonflate_push_token_file='/push'\n", true},
 		{"refresh without url", data + "konflate_push_token_file='/push'\n", false},
 		{"custom", "check_name='Change review'\nbutton_label='Allow'\n" + data, true},
@@ -54,6 +57,9 @@ token_file="/another"
 			c, err := readConfig(path)
 			if (err == nil) != tc.valid {
 				t.Fatalf("valid=%v, err=%v", tc.valid, err)
+			}
+			if tc.valid && c.Repos["org/project"].SkipUnpruned != (tc.name == "skip unpruned") {
+				t.Fatal("unexpected approval policy")
 			}
 			if tc.name == "defaults" && (c.Check != "Manual approval" || c.Label != "Approve") {
 				t.Error("missing defaults")

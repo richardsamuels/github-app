@@ -141,6 +141,9 @@ func (s *server) publish(ctx context.Context, r *repository, pr int, sha, result
 		title = "Review unavailable"
 	case "success":
 		title = "No deletions"
+		if strings.HasPrefix(summary, unmanagedHeading) {
+			title = "Pruning disabled · resources retained and unmanaged"
+		}
 	case "action_required":
 		body.Actions = []*github.CheckRunAction{{Label: s.label, Description: "Approve this revision", Identifier: nonce}}
 	default:

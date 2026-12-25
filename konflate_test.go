@@ -188,3 +188,83 @@ func TestResumesWithoutDeletionsNeedReview(t *testing.T) {
 		t.Fatal(state, summary, err)
 	}
 }
+
+func TestUnprunedRemovals(t *testing.T) {
+	const owner = "Kustomization flux-system/konflate"
+	const second = "Kustomization flux-system/github-app"
+	one := func(parent string) object {
+		return object{"rule": "not-pruned", "level": "caution", "resource": parent, "detail": "1 removed resource under " + parent + ", which does not prune; Flux will leave it running in-cluster, unmanaged"}
+	}
+	two := one(owner)
+	two["detail"] = "2 removed resources under " + owner + ", which does not prune; Flux will leave them running in-cluster, unmanaged"
+	for _, tc := range []struct {
+		name     string
+		enabled  bool
+		parents  []string
+		warnings []object
+		want     string
+	}{
+		{"default", false, []string{owner}, []object{one(owner)}, "action_required"},
+		{"single", true, []string{owner}, []object{one(owner)}, "success"},
+		{"multiple owners", true, []string{owner, second}, []object{one(second), one(owner)}, "success"},
+		{"multiple removals", true, []string{owner, owner}, []object{two}, "success"},
+		{"mixed", true, []string{owner, second}, []object{one(owner)}, "action_required"},
+		{"mismatch", true, []string{owner}, []object{one(second)}, "action_required"},
+		{"missing", true, []string{owner}, nil, "action_required"},
+		{"wrong count", true, []string{owner, owner}, []object{one(owner)}, "action_required"},
+		{"duplicate", true, []string{owner}, []object{one(owner), one(owner)}, "action_required"},
+		{"unsupported owner", true, []string{"HelmRelease default/demo"}, []object{one("HelmRelease default/demo")}, "action_required"},
+		{"malformed", true, []string{owner}, []object{{"rule": "not-pruned", "level": "caution", "resource": owner, "detail": "1 removed resource"}}, "action_required"},
+		{"conflict", true, []string{owner}, []object{one(owner), {"detail": "danger (the Kustomization prunes: it is deleted in-cluster on merge)"}}, "action_required"},
+		{"blocking", true, []string{owner}, []object{one(owner), {"level": "blocking"}}, "failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, r, _, env := konflateTest(t)
+			r.skipUnpruned = tc.enabled
+			d := env["diff"].(object)
+			var resources []object
+			for i, parent := range tc.parents {
+				resources = append(resources, object{"kind": "ConfigMap", "name": []string{"default/a", "default/b"}[i], "parent": parent, "status": "removed"})
+			}
+			d["resources"], d["warnings"] = resources, tc.warnings
+			d["summary"].(object)["removed"] = len(resources)
+			if err := f.server.reconcile(t.Context(), r, reviewPR{Number: 7, HeadSHA: headSHA, Status: "ready"}); err != nil {
+				t.Fatal(err)
+			}
+			if f.run["conclusion"] != tc.want {
+				t.Fatal(f.run)
+			}
+			if tc.want == "success" {
+				out := f.run["output"].(object)
+				if !strings.Contains(out["title"].(string), "unmanaged") || !strings.Contains(out["summary"].(string), "default/a") || f.run["actions"] != nil {
+					t.Fatal(f.run)
+				}
+			}
+		})
+	}
+}
+
+func TestUnprunedReviewCannotCarryOver(t *testing.T) {
+	f, r, _, env := konflateTest(t)
+	r.skipUnpruned = true
+	d := env["diff"].(object)
+	warning := object{"level": "caution", "rule": "not-pruned", "resource": "Kustomization flux-system/konflate", "detail": "1 removed resource under Kustomization flux-system/konflate, which does not prune; Flux will leave it running in-cluster, unmanaged"}
+	d["warnings"] = []object{warning}
+	sync := func(want string) {
+		t.Helper()
+		if err := f.server.reconcile(t.Context(), r, reviewPR{Number: 7, HeadSHA: headSHA, Status: "ready"}); err != nil {
+			t.Fatal(err)
+		}
+		if f.run["conclusion"] != want {
+			t.Fatal(f.run)
+		}
+	}
+	sync("success")
+	delete(d, "warnings")
+	sync("action_required")
+	resumeDiff(d)
+	d["warnings"] = append(d["warnings"].([]object), warning)
+	sync("action_required")
+	d["truncated"] = 1
+	sync("failure")
+}

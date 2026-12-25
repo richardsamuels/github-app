@@ -10,3 +10,4 @@ installation_id = 67890
 token_file = "/run/secrets/owner-repo-token"
 # konflate_url = "http://konflate.default.svc.cluster.local:8080"
 # konflate_push_token_file = "/run/secrets/konflate-push-token"
+# skip_approval_when_pruning_disabled = false
