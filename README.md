@@ -37,6 +37,70 @@ Mount the app key, webhook secret and repository tokens read-only where the cont
 
 The app writes JSON logs to stderr. It verifies [GitHub webhook signatures](https://docs.github.com/en/webhooks/webhook-events-and-payloads#delivery-headers) with the Go client's HMAC verifier. GitHub documents SHA-256 and legacy SHA-1. For compatibility, the app also accepts SHA-512. It checks `X-Hub-Signature-512`, `X-Hub-Signature-256` and `X-Hub-Signature` in that order. Only the first present header counts. Invalid or duplicate values fail verification.
 
+## Notify Hermes about GitHub Actions
+
+To enable CI notifications, subscribe the app to **Check suite** events and
+uncomment the `[ci]` example in [config.example.toml](config.example.toml).
+The relay covers every repository where the app is installed, including future
+additions. Use GitHub's installation settings to control repository access.
+The app reads the current default branch from GitHub with a token scoped
+to read Checks, Metadata and Pull requests for one repository.
+GitHub grants the **app** its full registered permissions across installed
+repositories. Review those permissions before adding repositories.
+
+Approval checks and Konflate stay opt-in per repository. Omit all
+`[repositories."owner/repo"]` tables to run the CI relay alone.
+
+Configure Morgan's private Hermes webhook with `signature: generic`, allow
+the event `github_ci` and mount a separate hex secret from `openssl rand -hex 32`
+on both sides. Use HTTPS outside a trusted network. The app signs the body,
+timestamp and stable payload ID with Standard Webhooks HMAC-SHA256.
+For example, Morgan receives this JSON for an open PR.
+
+```json
+{
+  "event_type": "github_ci",
+  "repository": "owner/project",
+  "repository_id": 987654321,
+  "base_branch": "master",
+  "pull_request": 31,
+  "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "conclusion": "failure",
+  "updated_at": "2026-12-20T10:00:00Z"
+}
+```
+
+On each completed GitHub Actions suite, the app queries the current branch
+and waits for all visible Actions suites on that commit to finish. Failure
+takes precedence over cancellation, then success. Neutral and skipped suites
+don't count. The default branch and open same-repository PRs targeting that
+branch send all three outcomes, including successful reruns. Default branch
+events omit `pull_request`. Use a Hermes route script to decide which events
+should start an agent turn. The app skips forks, superseded commits and
+closed PRs. It rejects incomplete results above 100 suites. A later workflow
+can change the result. Morgan should recheck the head and CI before acting.
+
+### Recover failed deliveries
+
+At startup and every two minutes, the app uses an app JWT to scan up to 500
+recent [GitHub deliveries](https://docs.github.com/en/rest/apps/webhooks).
+It requests at most ten redeliveries per pass for completed check suites across
+all installations. It retries missing responses, HTTP 408, 429 and 5xx
+after at least 2, 4, 8 and 16 minutes. A successful attempt or an original
+delivery older than 50 minutes ends recovery. Other event types never replay.
+
+Hermes must confirm admission (`202 accepted`) or a duplicate (`200 duplicate`)
+with the matching `delivery_id`. A script can also suppress a turn. The app
+accepts HTTP 200 with `{"status":"ignored","reason":"script","route":"ci"}`
+and no delivery ID when the configured URL ends in `/ci`. The route must match
+the last path component. Other responses trigger recovery.
+
+The ID stays stable for the same snapshot
+so Hermes can suppress retries within its one-hour deduplication window.
+Admission does not guarantee that Morgan completed a turn. If GitHub never
+sent an event, the outage exceeds the window or Hermes loses an accepted
+event, inspect CI directly before resuming work.
+
 ## Review Konflate deletions
 
 Set `konflate_url` in the repository table as shown in [config.example.toml](config.example.toml). Subscribe to **Pull request** and **Check run** events. Keep the token file configured. The service rejects direct submissions for this repository.
