@@ -34,7 +34,7 @@ type render struct {
 		Failures            []json.RawMessage
 		Warnings            []struct{ Level, Rule, Resource, Detail string }
 		Withheld, Truncated int
-		Resources           []struct{ Parent, Kind, Name, Status string }
+		Resources           []diffResource
 	}
 }
 
@@ -113,8 +113,9 @@ func (env *render) plan(number int, sha string) (string, string, error) {
 	if counts == nil || counts.Removed == nil || counts.Added == nil || counts.Changed == nil {
 		return "", "", incomplete
 	}
-	var rows []string
+	var rows, replacements []string
 	var added, changed int
+	rotations := configMapRotations(d.Resources)
 	for _, item := range d.Resources {
 		switch item.Status {
 		case "added":
@@ -127,15 +128,19 @@ func (env *render) plan(number int, sha string) (string, string, error) {
 					return "", "", incomplete
 				}
 			}
-			rows = append(rows, fmt.Sprintf("| `%s` | `%s` | `%s` |", item.Parent, item.Kind, item.Name))
+			if next := rotations[resourceID{item.Parent, item.Kind, item.Name}]; next != "" {
+				replacements = append(replacements, fmt.Sprintf("- `%s` · `%s` → `%s`", item.Parent, item.Name, next))
+			} else {
+				rows = append(rows, fmt.Sprintf("| `%s` | `%s` | `%s` |", item.Parent, item.Kind, item.Name))
+			}
 		default:
 			return "", "", incomplete
 		}
 	}
-	if len(rows) != *counts.Removed || added != *counts.Added || changed != *counts.Changed {
+	if len(rows)+len(replacements) != *counts.Removed || added != *counts.Added || changed != *counts.Changed {
 		return "", "", incomplete
 	}
-	if len(rows) == 0 && len(resumes) == 0 {
+	if len(rows) == 0 && len(resumes) == 0 && len(replacements) == 0 {
 		return "success", "Konflate found no resource deletions.", nil
 	}
 	var summary string
@@ -146,11 +151,19 @@ func (env *render) plan(number int, sha string) (string, string, error) {
 		sort.Strings(rows)
 		summary += "## Proposed deletions\n\n| Flux owner | Kind | Namespace / name |\n| --- | --- | --- |\n" + strings.Join(rows, "\n") + "\n\n"
 	}
-	summary += "Approval records your review of this commit. It does not delete resources."
+	if len(replacements) > 0 {
+		sort.Strings(replacements)
+		summary += "## Generated ConfigMap replacements (no approval needed)\n\n" + strings.Join(replacements, "\n") + "\n\n"
+	}
+	result := "success"
+	if len(rows) > 0 || len(resumes) > 0 {
+		result = "action_required"
+		summary += "Approval records your review of this commit. It does not delete resources."
+	}
 	if len(summary) > 64000 {
 		return "", "", incomplete
 	}
-	return "action_required", summary, nil
+	return result, summary, nil
 }
 
 var renderClient = &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
