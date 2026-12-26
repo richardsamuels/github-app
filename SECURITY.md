@@ -4,7 +4,7 @@ Use this checklist with GitHub's [app recommendations](https://docs.github.com/e
 
 ## Before enabling a required check
 
-- Install the app only on selected repositories. Grant the permissions in the [setup guide](README.md#set-up-github). Subscribe only to check runs. Leave device flow, user authorization and callback URLs disabled. The service acts as the app when it updates its own checks.
+- Install the app only on selected repositories. Grant the permissions in the [setup guide](README.md#set-up-github). Subscribe to check runs for approvals, pull requests for Konflate and check suites only for the optional [Hermes relay](README.md#notify-hermes-about-github-actions). Leave device flow, user authorization and callback URLs disabled. The service acts as the app when it updates its own checks.
 - Verify the installation owner accepted the requested permissions. Allow time for permission changes. The app uses a separate read-only Administration token for classic protection. Self-approval fails closed if the app cannot determine the review policy.
 - Match each repository name with its numeric ID. Run `gh api repos/OWNER/REPO --jq .id`. Recheck the installation and update the name after a rename or transfer. The service limits each installation token to one repository and caches it in memory until refresh.
 - Keep the private key and secrets in a secret store. Mount them read-only and restrict access to the service identity. Store a different random secret for every caller repository. Keep credentials away from PR code and workflow logs.
@@ -17,12 +17,12 @@ Monitor JSON logs for failed authentication, denied approvals, GitHub API errors
 
 When a caller receives HTTP 429, wait at least the number of seconds in `Retry-After`. Use bounded exponential backoff for transient errors. Stop on stale plans and resubmit only the latest revision.
 
-GitHub does not automatically retry failed webhooks. After resolving an outage, [redeliver failed deliveries](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/redelivering-webhooks) from the app settings. The service remembers the last 256 successful approval delivery IDs per repository until restart. It also checks the current check run and button identifier before approving. A stale click requires a fresh review.
+GitHub does not automatically retry failed webhooks. The Hermes relay requests [bounded redelivery](README.md#recover-failed-deliveries) for CI events. It never retries approvals. After resolving an outage, [redeliver failed deliveries](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/redelivering-webhooks) from the app settings. The service remembers the last 256 successful approval delivery IDs per repository until restart. It also checks the current check run and button identifier before approving. A stale click requires a fresh review.
 
 ## Incidents and removal
 
 1. Suspend the affected installation or isolate the service. Pause affected merges and review check history for unexpected approvals. A fresh commit forces a new check.
-2. Replace any exposed app key, webhook secret or caller token. Update the secret store and the corresponding GitHub or caller settings, restart the service and revoke old credentials. Immediately [revoke compromised installation tokens](https://docs.github.com/en/rest/apps/installations#revoke-an-installation-access-token).
+2. Replace any exposed app key, webhook secret, Hermes signing secret or caller token. Update the secret store and the corresponding GitHub or caller settings, restart the service and revoke old credentials. Immediately [revoke compromised installation tokens](https://docs.github.com/en/rest/apps/installations#revoke-an-installation-access-token).
 3. Review logs and failed deliveries before restoring access. Verify an approval on a test PR before resuming merges. Triage CodeQL, secret scanning and dependency alerts regularly.
 
 To remove a repository, coordinate replacement of its required check, remove installation access and delete its TOML entry and caller secret. Restart the service. It has no local database. GitHub retains check summaries and approval history. Keep personal or sensitive information out of summaries and purge operator logs under the deployment's retention policy.

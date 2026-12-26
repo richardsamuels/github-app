@@ -10,3 +10,14 @@ installation_id = 67890
 token_file = "/run/secrets/owner-repo-token"
 # konflate_url = "http://konflate.default.svc.cluster.local:8080"
 # konflate_push_token_file = "/run/secrets/konflate-push-token"
+
+# Optional, independent of the approval repositories above.
+# [ci]
+# hermes_url = "http://hermes:8644/p/morgan/webhooks/ci"
+# secret_file = "/run/secrets/hermes-ci"
+#
+# [ci.repositories."owner/project"]
+# repository_id = 987654321
+# installation_id = 67890
+# branch = "master"
+# pull_requests = true
