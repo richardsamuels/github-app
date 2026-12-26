@@ -41,7 +41,11 @@ The app writes JSON logs to stderr. It verifies [GitHub webhook signatures](http
 
 Set `konflate_url` in the repository table as shown in [config.example.toml](config.example.toml). Subscribe to **Pull request** and **Check run** events. Keep the token file configured. The service rejects direct submissions for this repository.
 
-Opening or updating a same-repository PR starts **Manual approval** immediately. The service polls Konflate every 20 seconds. A complete render with no removals passes. A removal requires **Approve** in Checks. The app checks the plan again on click. Forks are unsupported.
+Opening or updating a same-repository PR starts **Manual approval** immediately. The service polls Konflate every 20 seconds. A complete render with no removals passes. Unpaired removals require **Approve** in Checks. The app checks the plan again on click. Forks are unsupported.
+
+The check lists generated ConfigMap replacements separately and passes automatically if those are the only removals. The app requires exactly one old and one new ConfigMap with the same Flux Kustomization, namespace and base name. It reconstructs both manifests from Konflate’s unified diff and verifies both name suffixes with Kustomize’s hasher. A changed Deployment, StatefulSet, DaemonSet, Job or CronJob must switch the same named volume to the new ConfigMap. Every visible direct volume reference to the old map in those workloads under that owner must switch.
+
+The check still requires approval for Secrets, ambiguous pairs, unverifiable hashes and changes with only environment or projected volume references. Konflate omits unchanged workloads, so the check cannot rule out references outside the diff.
 
 Failed and incomplete renders block review, with one exception. When a PR resumes suspended Flux controllers, Konflate can omit their output from the comparison. Each withheld parent must match a changed Kustomization or HelmRelease, a `resumes` warning and a `diff-withheld` warning identifying suspension on the base alone. The check lists every exception and requires manual approval even with no visible removals. Inspect the accumulated changes for those parents before approving. Unknown warning formats, unmatched counts and mixed causes block review.
 

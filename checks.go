@@ -140,7 +140,7 @@ func (s *server) publish(ctx context.Context, r *repository, pr int, sha, result
 	case "failure":
 		title = "Review unavailable"
 	case "success":
-		title = "No deletions"
+		title = "No manual approval needed"
 	case "action_required":
 		body.Actions = []*github.CheckRunAction{{Label: s.label, Description: "Approve this revision", Identifier: nonce}}
 	default:
