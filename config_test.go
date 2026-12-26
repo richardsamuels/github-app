@@ -31,11 +31,6 @@ token_file="/token"
 	ci := `[ci]
 hermes_url="http://hermes/webhooks/ci"
 secret_file="/ci"
-[ci.repositories."org/other"]
-repository_id=102
-installation_id=42
-branch="master"
-pull_requests=true
 `
 	for _, tc := range []struct {
 		name, data string
@@ -43,8 +38,10 @@ pull_requests=true
 	}{
 		{"defaults", data, true},
 		{"separate CI", data + ci, true},
-		{"shared project", data + strings.NewReplacer("org/other", "org/project", "102", "101").Replace(ci), true},
-		{"conflicting project", data + strings.Replace(ci, "org/other", "org/project", 1), false},
+		{"CI only", strings.Split(data, "[repositories.")[0] + ci, true},
+		{"no features", strings.Split(data, "[repositories.")[0], false},
+		{"unexpected CI list", data + ci + `[ci.repositories."org/other"]
+repository_id=102`, false},
 		{"credentials in URL", data + strings.Replace(ci, "//hermes", "//secret@hermes", 1), false},
 		{"missing secret", data + strings.Replace(ci, `secret_file="/ci"`, "", 1), false},
 		{"refresh", data + "konflate_url='http://konflate:8080'\nkonflate_push_token_file='/push'\n", true},

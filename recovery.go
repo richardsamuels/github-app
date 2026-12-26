@@ -56,29 +56,23 @@ func (c *ciRelay) candidates(history []*github.HookDelivery, now time.Time) []in
 	byGUID := map[string]*attempts{}
 	for _, d := range history {
 		if d.GetEvent() != "check_suite" || d.GetAction() != "completed" || d.GetGUID() == "" ||
-			d.GetID() <= 0 || d.Redelivery == nil || d.DeliveredAt == nil {
+			d.GetID() <= 0 || d.GetRepositoryID() <= 0 || d.GetInstallationID() <= 0 || d.Redelivery == nil || d.DeliveredAt == nil {
 			continue
 		}
-		for _, r := range c.config.Repos {
-			if r.ID != d.GetRepositoryID() || r.Installation != d.GetInstallationID() {
-				continue
-			}
-			a := byGUID[d.GetGUID()]
-			if a == nil {
-				a = &attempts{}
-				byGUID[d.GetGUID()] = a
-			}
-			a.count++
-			if !d.GetRedelivery() {
-				a.original = d
-			}
-			if a.latest == nil || d.DeliveredAt.After(a.latest.DeliveredAt.Time) {
-				a.latest = d
-			}
-			if code := d.GetStatusCode(); code >= 200 && code < 300 {
-				a.success = true
-			}
-			break
+		a := byGUID[d.GetGUID()]
+		if a == nil {
+			a = &attempts{}
+			byGUID[d.GetGUID()] = a
+		}
+		a.count++
+		if !d.GetRedelivery() {
+			a.original = d
+		}
+		if a.latest == nil || d.DeliveredAt.After(a.latest.DeliveredAt.Time) {
+			a.latest = d
+		}
+		if code := d.GetStatusCode(); code >= 200 && code < 300 {
+			a.success = true
 		}
 	}
 	var ids []int64

@@ -18,14 +18,10 @@ import (
 )
 
 func TestCIScope(t *testing.T) {
-	for pulls, want := range map[bool]string{
-		false: `{"repository_ids":[102],"permissions":{"checks":"read","metadata":"read"}}`,
-		true:  `{"repository_ids":[102],"permissions":{"checks":"read","metadata":"read","pull_requests":"read"}}`,
-	} {
-		got, err := json.Marshal(ciTokenScope(&ciRepository{ID: 102, Pulls: pulls}))
-		if err != nil || string(got) != want {
-			t.Errorf("CI token scope %s %v", got, err)
-		}
+	want := `{"repository_ids":[102],"permissions":{"checks":"read","metadata":"read","pull_requests":"read"}}`
+	got, err := json.Marshal(ciTokenScope(102))
+	if err != nil || string(got) != want {
+		t.Errorf("CI token scope %s %v", got, err)
 	}
 }
 
@@ -42,7 +38,14 @@ func TestCIWebhook(t *testing.T) {
 		{"fork", "fix/build", "failure", "", 204},
 		{"closed", "fix/build", "success", "", 204},
 		{"master failed", "master", "timed_out", "failure", 204},
-		{"master passed", "master", "success", "", 204},
+		{"master passed", "master", "success", "success", 204},
+		{"alternate default branch", "main", "cancelled", "cancelled", 204},
+		{"script ignored", "master", "success", "success", 204},
+		{"unknown reason", "master", "success", "success", 503},
+		{"wrong route", "master", "success", "success", 503},
+		{"wrong ID", "master", "success", "success", 503},
+		{"repository changed", "master", "success", "", 204},
+		{"installation removed", "master", "success", "", 204},
 		{"master moved", "master", "failure", "", 204},
 		{"disabled", "master", "failure", "", 204},
 		{"untrusted app", "master", "failure", "", 204},
@@ -61,14 +64,32 @@ func TestCIWebhook(t *testing.T) {
 			case "untrusted app":
 				trigger["app"] = object{"id": 10}
 			case "wrong installation":
-				event["installation"] = object{"id": 21}
+				event["installation"] = object{"id": 0}
 			case "wrong signature":
 				key = "invalid"
 			case "master moved":
 				suite["head_sha"] = strings.Repeat("b", 40)
 			}
+			base := "master"
+			if tc.name == "alternate default branch" {
+				base = "main"
+			}
 			match := mock.WithRequestMatchHandler
 			client, err := github.NewClient(github.WithHTTPClient(mock.NewMockedHTTPClient(
+				match(mock.GetReposByOwnerByRepo, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != "/repos/org/project" {
+						t.Errorf("unexpected metadata query %s", r.URL)
+					}
+					if tc.name == "installation removed" {
+						w.WriteHeader(404)
+						return
+					}
+					id := 102
+					if tc.name == "repository changed" {
+						id = 103
+					}
+					json.NewEncoder(w).Encode(object{"full_name": "org/project", "id": id, "default_branch": base})
+				})),
 				match(mock.GetReposPullsByOwnerByRepo, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					q := r.URL.Query()
 					if q.Get("head") != "org:fix/build" || q.Get("base") != "master" || q.Get("state") != "open" {
@@ -118,13 +139,27 @@ func TestCIWebhook(t *testing.T) {
 					t.Error("invalid signature")
 				}
 				var msg ciMessage
-				if json.Unmarshal(data, &msg) != nil || msg.Event != "github_ci" || msg.Repository != "org/project" || msg.RepositoryID != 102 || msg.SHA != headSHA || msg.Conclusion != tc.want || msg.Branch != "master" || msg.Updated.IsZero() || (tc.branch == "master" && msg.Pull != 0) || (tc.branch != "master" && msg.Pull != 31) {
+				if json.Unmarshal(data, &msg) != nil || msg.Event != "github_ci" || msg.Repository != "org/project" || msg.RepositoryID != 102 || msg.SHA != headSHA || msg.Conclusion != tc.want || msg.Branch != base || msg.Updated.IsZero() || (tc.branch == base && msg.Pull != 0) || (tc.branch != base && msg.Pull != 31) {
 					t.Errorf("unexpected notification %s", data)
 				}
 				ids <- id
 				if tc.name == "Hermes failure" {
 					w.WriteHeader(202)
 					return
+				}
+				switch tc.name {
+				case "script ignored", "unknown reason", "wrong route":
+					result := object{"status": "ignored", "reason": "script", "route": "ci"}
+					if tc.name == "unknown reason" {
+						result["reason"] = "other"
+					}
+					if tc.name == "wrong route" {
+						result["route"] = "other"
+					}
+					json.NewEncoder(w).Encode(result)
+					return
+				case "wrong ID":
+					id = "another"
 				}
 				status := "accepted"
 				if len(ids) == 1 {
@@ -136,7 +171,12 @@ func TestCIWebhook(t *testing.T) {
 			}))
 			defer hs.Close()
 			if tc.name != "disabled" {
-				f.server.ci = &ciRelay{config: &ciConfig{URL: hs.URL, Repos: map[string]*ciRepository{"org/project": {ID: 102, Installation: 20, Branch: "master", Pulls: true, client: client}}}, secret: "relay"}
+				f.server.ci = &ciRelay{config: &ciConfig{URL: hs.URL + "/p/morgan/webhooks/ci"}, secret: "relay", client: func(installation, id int64) (*github.Client, error) {
+					if installation != 20 || id != 102 {
+						t.Errorf("unexpected token scope %d/%d", installation, id)
+					}
+					return client, nil
+				}}
 			}
 			f.post("/webhook", event, key, tc.status)
 			f.post("/webhook", event, key, tc.status)
@@ -160,7 +200,7 @@ func TestCIRecovery(t *testing.T) {
 		return object{"id": id, "guid": guid, "installation_id": 20, "repository_id": 102, "event": "check_suite", "action": "completed", "redelivery": retry, "status_code": code, "delivered_at": now.Add(-time.Duration(age) * time.Minute)}
 	}
 	wrongRepo := attempt(1, 5, 503, "unexpected", false)
-	wrongRepo["repository_id"] = 101
+	wrongRepo["repository_id"] = 0
 	approval := attempt(2, 5, 503, "approval", false)
 	approval["event"] = "check_run"
 	page1 := []object{wrongRepo, approval, attempt(3, 1, 503, "recent", false), attempt(4, 3, 204, "ok", true), attempt(5, 3, 503, "backoff", true), attempt(6, 5, 403, "denied", false)}
@@ -184,7 +224,7 @@ func TestCIRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := ciRelay{app: client, config: &ciConfig{Repos: map[string]*ciRepository{"org/project": {ID: 102, Installation: 20}}}}
+	c := ciRelay{app: client}
 	if err := c.retryFailed(t.Context(), now); err != nil {
 		t.Fatal(err)
 	}

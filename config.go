@@ -8,6 +8,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -16,18 +17,16 @@ import (
 	"github.com/google/go-github/v88/github"
 )
 
-type ciRepository struct {
-	ID           int64  `toml:"repository_id"`
-	Installation int64  `toml:"installation_id"`
-	Branch       string `toml:"branch"`
-	Pulls        bool   `toml:"pull_requests"`
-	client       *github.Client
+var repositoryName = regexp.MustCompile(`^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$`)
+
+func validRepository(full string) bool {
+	_, name, _ := strings.Cut(full, "/")
+	return repositoryName.MatchString(full) && name != "." && name != ".."
 }
 
 type ciConfig struct {
-	URL    string                   `toml:"hermes_url"`
-	Secret string                   `toml:"secret_file"`
-	Repos  map[string]*ciRepository `toml:"repositories"`
+	URL    string `toml:"hermes_url"`
+	Secret string `toml:"secret_file"`
 }
 
 type config struct {
@@ -55,17 +54,16 @@ func readConfig(path string) (config, error) {
 	if len(meta.Undecoded()) > 0 {
 		return config{}, fmt.Errorf("unknown setting %s", meta.Undecoded()[0])
 	}
-	if c.AppID <= 0 || c.Key == "" || c.Secret == "" || len(c.Repos) == 0 {
-		return config{}, errors.New("set app_id, private_key_file, webhook_secret_file and repositories")
+	if c.AppID <= 0 || c.Key == "" || c.Secret == "" || (len(c.Repos) == 0 && c.CI == nil) {
+		return config{}, errors.New("set app_id, private_key_file, webhook_secret_file and either repositories or ci")
 	}
 	if strings.TrimSpace(c.Check) == "" || strings.TrimSpace(c.Label) == "" || utf8.RuneCountInString(c.Label) > 20 {
 		return config{}, errors.New("invalid check_name or button_label")
 	}
-	valid := regexp.MustCompile(`^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$`)
+
 	ids := map[int64]bool{}
 	for full, entry := range c.Repos {
-		_, name, _ := strings.Cut(full, "/")
-		if !valid.MatchString(full) || name == "." || name == ".." || entry.ID <= 0 || ids[entry.ID] || entry.Installation <= 0 || entry.Token == "" {
+		if !validRepository(full) || entry.ID <= 0 || ids[entry.ID] || entry.Installation <= 0 || entry.Token == "" {
 			return config{}, fmt.Errorf("invalid repository configuration for %q", full)
 		}
 		if entry.PushToken != "" && entry.Konflate == "" {
@@ -82,24 +80,8 @@ func readConfig(path string) (config, error) {
 	if c.CI != nil {
 		u, err := url.Parse(c.CI.URL)
 		if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
-			(u.Scheme != "https" && u.Scheme != "http") || c.CI.Secret == "" || len(c.CI.Repos) == 0 {
-			return config{}, errors.New("set ci.hermes_url, ci.secret_file and ci.repositories")
-		}
-		branches := regexp.MustCompile(`^[a-zA-Z0-9_-][a-zA-Z0-9_./-]*$`)
-		for full, entry := range c.CI.Repos {
-			_, name, _ := strings.Cut(full, "/")
-			if !valid.MatchString(full) || name == "." || name == ".." || entry.ID <= 0 || entry.Installation <= 0 ||
-				!branches.MatchString(entry.Branch) || strings.Contains(entry.Branch, "..") {
-				return config{}, fmt.Errorf("invalid CI repository %q", full)
-			}
-			if existing, ok := c.Repos[full]; ok {
-				if existing.ID != entry.ID || existing.Installation != entry.Installation {
-					return config{}, errors.New("conflicting CI repository identity")
-				}
-			} else if ids[entry.ID] {
-				return config{}, errors.New("duplicate CI repository ID")
-			}
-			ids[entry.ID] = true
+			(u.Scheme != "https" && u.Scheme != "http") || c.CI.Secret == "" || strings.Trim(u.Path, "/") == "" {
+			return config{}, errors.New("set ci.hermes_url with the route path and ci.secret_file")
 		}
 	}
 	return c, nil
@@ -171,25 +153,44 @@ func newServer(c config) (*server, error) {
 		if err != nil {
 			return nil, err
 		}
-		for _, repo := range c.CI.Repos {
-			tr := ghinstallation.NewFromAppsTransport(apps, repo.Installation)
-			tr.InstallationTokenOptions = ciTokenScope(repo)
-			repo.client, err = githubClient(tr)
-			if err != nil {
-				return nil, err
-			}
-		}
-		s.ci = &ciRelay{config: c.CI, secret: key, app: app}
+		s.ci = &ciRelay{config: c.CI, secret: key, app: app, client: ciClients(apps)}
 	}
 	return s, nil
 }
 
-func ciTokenScope(repo *ciRepository) *github.InstallationTokenOptions {
-	p := &github.InstallationPermissions{Checks: github.Ptr("read"), Metadata: github.Ptr("read")}
-	if repo.Pulls {
-		p.PullRequests = github.Ptr("read")
+func ciTokenScope(id int64) *github.InstallationTokenOptions {
+	return &github.InstallationTokenOptions{RepositoryIDs: []int64{id}, Permissions: &github.InstallationPermissions{
+		Checks: github.Ptr("read"), Metadata: github.Ptr("read"), PullRequests: github.Ptr("read"),
+	}}
+}
+
+// Reuse the installation transport's token cache across suite events. Cap the
+// number of clients retained as repositories enter and leave installations.
+func ciClients(apps *ghinstallation.AppsTransport) func(int64, int64) (*github.Client, error) {
+	var mu sync.Mutex
+	clients := make(map[[2]int64]*github.Client)
+	return func(installation, id int64) (*github.Client, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		key := [2]int64{installation, id}
+		if client := clients[key]; client != nil {
+			return client, nil
+		}
+		tr := ghinstallation.NewFromAppsTransport(apps, installation)
+		tr.InstallationTokenOptions = ciTokenScope(id)
+		client, err := githubClient(tr)
+		if err != nil {
+			return nil, err
+		}
+		if len(clients) >= 128 {
+			for k := range clients {
+				delete(clients, k)
+				break
+			}
+		}
+		clients[key] = client
+		return client, nil
 	}
-	return &github.InstallationTokenOptions{RepositoryIDs: []int64{repo.ID}, Permissions: p}
 }
 
 // Limit Administration read to classic branch protection lookups. Each

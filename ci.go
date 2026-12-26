@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +26,7 @@ type ciRelay struct {
 	config *ciConfig
 	secret string
 	app    *github.Client
+	client func(int64, int64) (*github.Client, error)
 }
 
 // Omit user-controlled text, including PR titles, head branch names and logs.
@@ -46,22 +48,22 @@ func (c *ciRelay) handle(ctx context.Context, payload []byte) int {
 	}
 	suite := event.GetCheckSuite()
 	full := event.GetRepo().GetFullName()
-	repo := c.config.Repos[full]
-	if repo == nil || event.GetAction() != "completed" || suite.GetStatus() != "completed" || suite.GetApp().GetID() != actionsID {
+	installation, id := event.GetInstallation().GetID(), event.GetRepo().GetID()
+	if event.GetAction() != "completed" || suite.GetStatus() != "completed" || suite.GetApp().GetID() != actionsID {
 		return http.StatusNoContent
 	}
-	if repo.ID != event.GetRepo().GetID() || repo.Installation != event.GetInstallation().GetID() {
+	if !validRepository(full) || id <= 0 || installation <= 0 {
 		return http.StatusForbidden
 	}
 	if !validCommitID.MatchString(suite.GetHeadSHA()) || suite.GetID() <= 0 || suite.GetHeadBranch() == "" {
 		return http.StatusBadRequest
 	}
-	msg, err := repo.snapshot(ctx, full, suite)
+	msg, err := c.snapshot(ctx, installation, id, full, suite)
 	if err == nil && msg != nil {
 		err = c.send(ctx, *msg)
 	}
 	if err != nil {
-		slog.Warn("CI delivery failed", "repository_id", repo.ID, "suite_id", suite.GetID(), "error_type", fmt.Sprintf("%T", err))
+		slog.Warn("CI delivery failed", "repository_id", id, "suite_id", suite.GetID(), "error_type", fmt.Sprintf("%T", err))
 		return http.StatusServiceUnavailable
 	}
 	return http.StatusNoContent
@@ -69,25 +71,36 @@ func (c *ciRelay) handle(ctx context.Context, payload []byte) int {
 
 // A suite webhook tells us when to look. Read the current branch so a late
 // delivery cannot announce an old SHA or an earlier attempt's conclusion.
-func (r *ciRepository) snapshot(ctx context.Context, full string, event *github.CheckSuite) (*ciMessage, error) {
+func (c *ciRelay) snapshot(ctx context.Context, installation, id int64, full string, event *github.CheckSuite) (*ciMessage, error) {
 	owner, name, _ := strings.Cut(full, "/")
+	client, err := c.client(installation, id)
+	if err != nil {
+		return nil, err
+	}
+	repo, resp, err := client.Repositories.Get(ctx, owner, name)
+	if resp != nil && resp.StatusCode == 404 {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if repo.GetID() != id || repo.GetFullName() != full || repo.GetDefaultBranch() == "" {
+		return nil, nil
+	}
 	branch, sha := event.GetHeadBranch(), event.GetHeadSHA()
-	msg := ciMessage{Event: "github_ci", Repository: full, RepositoryID: r.ID, Branch: r.Branch, SHA: sha}
-	if branch != r.Branch {
-		if !r.Pulls {
-			return nil, nil
-		}
+	msg := ciMessage{Event: "github_ci", Repository: full, RepositoryID: id, Branch: repo.GetDefaultBranch(), SHA: sha}
+	if branch != msg.Branch {
 		// GitHub can omit pull_requests even for open same-repository heads.
-		pulls, _, err := r.client.PullRequests.List(ctx, owner, name, &github.PullRequestListOptions{
-			State: "open", Head: owner + ":" + branch, Base: r.Branch,
+		pulls, _, err := client.PullRequests.List(ctx, owner, name, &github.PullRequestListOptions{
+			State: "open", Head: owner + ":" + branch, Base: msg.Branch,
 		})
 		if err != nil {
 			return nil, err
 		}
 		for _, pr := range pulls {
 			head, base := pr.GetHead(), pr.GetBase()
-			if pr.GetState() == "open" && head.GetRepo().GetID() == r.ID && base.GetRepo().GetID() == r.ID &&
-				head.GetSHA() == sha && head.GetRef() == branch && base.GetRef() == r.Branch {
+			if pr.GetState() == "open" && head.GetRepo().GetID() == id && base.GetRepo().GetID() == id &&
+				head.GetSHA() == sha && head.GetRef() == branch && base.GetRef() == msg.Branch {
 				if msg.Pull != 0 {
 					return nil, errors.New("ambiguous CI head")
 				}
@@ -98,7 +111,7 @@ func (r *ciRepository) snapshot(ctx context.Context, full string, event *github.
 			return nil, nil
 		}
 	}
-	suites, resp, err := r.client.Checks.ListCheckSuitesForRef(ctx, owner, name, "refs/heads/"+branch,
+	suites, resp, err := client.Checks.ListCheckSuitesForRef(ctx, owner, name, "refs/heads/"+branch,
 		&github.ListCheckSuiteOptions{AppID: github.Ptr(int64(actionsID)), ListOptions: github.ListOptions{PerPage: 100}})
 	if resp != nil && resp.StatusCode == 404 {
 		return nil, nil
@@ -142,7 +155,7 @@ func (r *ciRepository) snapshot(ctx context.Context, full string, event *github.
 			msg.Updated = updated.UTC()
 		}
 	}
-	if !found || msg.Conclusion == "" || (msg.Pull == 0 && msg.Conclusion != "failure") {
+	if !found || msg.Conclusion == "" {
 		return nil, nil
 	}
 	if msg.Updated.IsZero() {
@@ -180,11 +193,18 @@ func (c *ciRelay) send(ctx context.Context, msg ciMessage) error {
 	defer res.Body.Close()
 	var result struct {
 		Status     string
+		Reason     string
+		Route      string
 		DeliveryID string `json:"delivery_id"`
 	}
-	if json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&result) != nil || result.DeliveryID != id ||
-		!(res.StatusCode == 202 && result.Status == "accepted" || res.StatusCode == 200 && result.Status == "duplicate") {
-		return errors.New("Hermes did not confirm admission")
+	body, err := io.ReadAll(io.LimitReader(res.Body, 4097))
+	if err != nil || len(body) > 4096 || json.Unmarshal(body, &result) != nil {
+		return errors.New("invalid Hermes response")
+	}
+	admitted := result.DeliveryID == id && (res.StatusCode == 202 && result.Status == "accepted" || res.StatusCode == 200 && result.Status == "duplicate")
+	suppressed := res.StatusCode == 200 && result.Status == "ignored" && result.Reason == "script" && result.Route == path.Base(req.URL.Path) && result.DeliveryID == ""
+	if !admitted && !suppressed {
+		return errors.New("unexpected Hermes acknowledgement")
 	}
 	slog.Info("CI notification", "repository_id", msg.RepositoryID, "pr", msg.Pull, "sha", msg.SHA, "conclusion", msg.Conclusion, "delivery", id, "status", result.Status)
 	return nil
