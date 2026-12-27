@@ -29,7 +29,7 @@ installation_id=42
 token_file="/token"
 `
 	ci := `[ci]
-hermes_url="http://hermes/webhooks/ci"
+paperclip_url="https://paperclip/api/routine-triggers/public/test/fire"
 secret_file="/ci"
 `
 	for _, tc := range []struct {
@@ -42,7 +42,7 @@ secret_file="/ci"
 		{"no features", strings.Split(data, "[repositories.")[0], false},
 		{"unexpected CI list", data + ci + `[ci.repositories."org/other"]
 repository_id=102`, false},
-		{"credentials in URL", data + strings.Replace(ci, "//hermes", "//secret@hermes", 1), false},
+		{"credentials in URL", data + strings.Replace(ci, "//paperclip", "//secret@paperclip", 1), false},
 		{"missing secret", data + strings.Replace(ci, `secret_file="/ci"`, "", 1), false},
 		{"refresh", data + "konflate_url='http://konflate:8080'\nkonflate_push_token_file='/push'\n", true},
 		{"refresh without url", data + "konflate_push_token_file='/push'\n", false},

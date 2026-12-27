@@ -3,7 +3,7 @@ package main
 import (
 	"crypto/hmac"
 	"crypto/sha256"
-	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,7 +18,7 @@ import (
 )
 
 func TestCIScope(t *testing.T) {
-	want := `{"repository_ids":[102],"permissions":{"checks":"read","metadata":"read","pull_requests":"read"}}`
+	want := `{"repository_ids":[102],"permissions":{"actions":"read","checks":"read","metadata":"read"}}`
 	got, err := json.Marshal(ciTokenScope(102))
 	if err != nil || string(got) != want {
 		t.Errorf("CI token scope %s %v", got, err)
@@ -30,20 +30,23 @@ func TestCIWebhook(t *testing.T) {
 		name, branch, result, want string
 		status                     int
 	}{
-		{"PR failure", "fix/build", "failure", "failure", 204},
-		{"rerun passed", "fix/build", "success", "success", 204},
-		{"other suite failed", "fix/build", "success", "failure", 204},
-		{"pending", "fix/build", "failure", "", 204},
-		{"old SHA", "fix/build", "failure", "", 204},
-		{"fork", "fix/build", "failure", "", 204},
-		{"closed", "fix/build", "success", "", 204},
+		{"branch failure", "fix/build", "failure", "failure", 204},
+		{"branch green", "fix/build", "success", "", 204},
+		{"branch cancelled", "fix/build", "cancelled", "", 204},
+		{"PR target", "master", "failure", "", 204},
+		{"PR alongside push", "master", "success", "success", 204},
+		{"missing workflow", "master", "failure", "", 503},
+		{"scheduled", "main", "failure", "failure", 204},
+		{"PR failure", "fix/build", "failure", "", 204},
+		{"other suite failed", "master", "success", "failure", 204},
+		{"pending", "master", "failure", "", 204},
 		{"master failed", "master", "timed_out", "failure", 204},
 		{"master passed", "master", "success", "success", 204},
 		{"alternate default branch", "main", "cancelled", "cancelled", 204},
-		{"script ignored", "master", "success", "success", 204},
-		{"unknown reason", "master", "success", "success", 503},
-		{"wrong route", "master", "success", "success", 503},
-		{"wrong ID", "master", "success", "success", 503},
+		{"setup receipt", "master", "failure", "failure", 204},
+		{"failed dispatch", "master", "failure", "failure", 503},
+		{"wrong ID", "master", "failure", "failure", 503},
+		{"redirect", "master", "failure", "failure", 503},
 		{"repository changed", "master", "success", "", 204},
 		{"installation removed", "master", "success", "", 204},
 		{"master moved", "master", "failure", "", 204},
@@ -52,7 +55,7 @@ func TestCIWebhook(t *testing.T) {
 		{"wrong installation", "master", "failure", "", 403},
 		{"wrong signature", "master", "failure", "", 401},
 		{"GitHub failure", "master", "failure", "", 503},
-		{"Hermes failure", "master", "failure", "failure", 503},
+		{"Paperclip failure", "master", "failure", "failure", 503},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := setup(t)
@@ -90,22 +93,29 @@ func TestCIWebhook(t *testing.T) {
 					}
 					json.NewEncoder(w).Encode(object{"full_name": "org/project", "id": id, "default_branch": base})
 				})),
-				match(mock.GetReposPullsByOwnerByRepo, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					q := r.URL.Query()
-					if q.Get("head") != "org:fix/build" || q.Get("base") != "master" || q.Get("state") != "open" {
-						t.Errorf("unexpected PR query %s", r.URL)
+				match(mock.GetReposActionsRunsByOwnerByRepo, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Query().Get("branch") != tc.branch || r.URL.Query().Get("head_sha") != headSHA {
+						t.Errorf("unexpected workflow query %s", r.URL)
 					}
-					head := object{"repo": object{"id": 102}, "ref": tc.branch, "sha": headSHA}
-					pr := object{"number": 31, "state": "open", "head": head, "base": object{"repo": object{"id": 102}, "ref": "master"}}
+					trigger := "push"
 					switch tc.name {
-					case "fork":
-						head["repo"] = object{"id": 103}
-					case "old SHA":
-						head["sha"] = strings.Repeat("b", 40)
-					case "closed":
-						pr["state"] = "closed"
+					case "PR failure":
+						trigger = "pull_request"
+					case "PR target":
+						trigger = "pull_request_target"
+					case "scheduled":
+						trigger = "schedule"
+					case "missing workflow":
+						trigger = ""
 					}
-					json.NewEncoder(w).Encode([]object{pr})
+					other := "push"
+					if tc.name == "PR alongside push" {
+						other = "pull_request"
+					}
+					json.NewEncoder(w).Encode(object{"total_count": 2, "workflow_runs": []object{
+						{"check_suite_id": 123, "head_sha": headSHA, "head_branch": tc.branch, "event": trigger},
+						{"check_suite_id": 124, "head_sha": headSHA, "head_branch": tc.branch, "event": other},
+					}})
 				})),
 				match(mock.EndpointPattern{Pattern: "/repos/{owner}/{repo}/commits/{ref:.*}/check-suites", Method: "GET"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.URL.Path != "/repos/org/project/commits/refs/heads/"+tc.branch+"/check-suites" || r.URL.Query().Get("app_id") != "15368" {
@@ -116,7 +126,7 @@ func TestCIWebhook(t *testing.T) {
 						return
 					}
 					suites := []object{suite}
-					if tc.name == "pending" || tc.name == "other suite failed" {
+					if tc.name == "pending" || tc.name == "other suite failed" || tc.name == "PR alongside push" {
 						other := object{"id": 124, "app": object{"id": 15368}, "head_sha": headSHA, "head_branch": tc.branch, "status": "completed", "conclusion": "failure"}
 						if tc.name == "pending" {
 							other["status"] = "in_progress"
@@ -132,46 +142,41 @@ func TestCIWebhook(t *testing.T) {
 			ids := make(chan string, 2)
 			hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				data, _ := io.ReadAll(r.Body)
-				id, ts := r.Header.Get("Webhook-Id"), r.Header.Get("Webhook-Timestamp")
+				id := r.Header.Get("Idempotency-Key")
 				mac := hmac.New(sha256.New, []byte("relay"))
-				mac.Write(append([]byte(id+"."+ts+"."), data...))
-				if ts == "" || id != fmt.Sprintf("ci-%x", sha256.Sum256(data)) || r.Header.Get("Webhook-Signature") != "v1,"+base64.StdEncoding.EncodeToString(mac.Sum(nil)) {
-					t.Error("invalid signature")
+				mac.Write(data)
+				if r.Method != "POST" || r.URL.Path != "/api/routine-triggers/public/test/fire" || r.Header.Get("Content-Type") != "application/json" ||
+					id != fmt.Sprintf("ci-%x", sha256.Sum256(data)) || r.Header.Get("X-Hub-Signature-256") != "sha256="+hex.EncodeToString(mac.Sum(nil)) {
+					t.Error("invalid Paperclip request")
 				}
 				var msg ciMessage
-				if json.Unmarshal(data, &msg) != nil || msg.Event != "github_ci" || msg.Repository != "org/project" || msg.RepositoryID != 102 || msg.SHA != headSHA || msg.Conclusion != tc.want || msg.Branch != base || msg.Updated.IsZero() || (tc.branch == base && msg.Pull != 0) || (tc.branch != base && msg.Pull != 31) {
+				if json.Unmarshal(data, &msg) != nil || msg.Event != "github_ci" || msg.Repository != "org/project" || msg.RepositoryID != 102 || msg.SHA != headSHA || msg.Conclusion != tc.want || msg.Branch != tc.branch || msg.DefaultBranch != base || msg.Updated.IsZero() {
 					t.Errorf("unexpected notification %s", data)
 				}
 				ids <- id
-				if tc.name == "Hermes failure" {
-					w.WriteHeader(202)
-					return
-				}
+				status := "issue_created"
 				switch tc.name {
-				case "script ignored", "unknown reason", "wrong route":
-					result := object{"status": "ignored", "reason": "script", "route": "ci"}
-					if tc.name == "unknown reason" {
-						result["reason"] = "other"
-					}
-					if tc.name == "wrong route" {
-						result["route"] = "other"
-					}
-					json.NewEncoder(w).Encode(result)
+				case "setup receipt":
+					w.WriteHeader(202)
+					json.NewEncoder(w).Encode(object{"status": "test_received", "test": true, "routineStarted": false})
 					return
+				case "Paperclip failure":
+					w.WriteHeader(503)
+					return
+				case "redirect":
+					http.Redirect(w, r, "/other", 307)
+					return
+				case "failed dispatch":
+					status = "failed"
 				case "wrong ID":
 					id = "another"
 				}
-				status := "accepted"
-				if len(ids) == 1 {
-					w.WriteHeader(202)
-				} else {
-					status = "duplicate"
-				}
-				json.NewEncoder(w).Encode(object{"status": status, "delivery_id": id})
+				w.WriteHeader(202)
+				json.NewEncoder(w).Encode(object{"status": status, "idempotencyKey": id})
 			}))
 			defer hs.Close()
 			if tc.name != "disabled" {
-				f.server.ci = &ciRelay{config: &ciConfig{URL: hs.URL + "/p/morgan/webhooks/ci"}, secret: "relay", client: func(installation, id int64) (*github.Client, error) {
+				f.server.ci = &ciRelay{config: &ciConfig{URL: hs.URL + "/api/routine-triggers/public/test/fire"}, secret: "relay", client: func(installation, id int64) (*github.Client, error) {
 					if installation != 20 || id != 102 {
 						t.Errorf("unexpected token scope %d/%d", installation, id)
 					}

@@ -9,7 +9,7 @@ import (
 )
 
 // GitHub retains the attempt history and reuses the GUID across redeliveries.
-// Keep automatic retries within Hermes's one-hour duplicate window.
+// Bound recovery to recent suite deliveries.
 const retryWindow = 50 * time.Minute
 
 func (c *ciRelay) recoverDeliveries() {

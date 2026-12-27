@@ -13,5 +13,5 @@ token_file = "/run/secrets/owner-repo-token"
 
 # Optional. Forward CI for every repository where the app is installed.
 # [ci]
-# hermes_url = "http://hermes:8644/p/morgan/webhooks/ci"
-# secret_file = "/run/secrets/hermes-ci"
+# paperclip_url = "https://paperclip.example.org/api/routine-triggers/public/REPLACE_ME/fire"
+# secret_file = "/run/secrets/paperclip-ci"

@@ -5,15 +5,13 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	"path"
-	"strconv"
 	"strings"
 	"time"
 
@@ -29,16 +27,16 @@ type ciRelay struct {
 	client func(int64, int64) (*github.Client, error)
 }
 
-// Omit user-controlled text, including PR titles, head branch names and logs.
+// Send only repository and CI metadata. Treat branch names as untrusted data.
 type ciMessage struct {
-	Event        string    `json:"event_type"`
-	Repository   string    `json:"repository"`
-	RepositoryID int64     `json:"repository_id"`
-	Branch       string    `json:"base_branch"`
-	Pull         int       `json:"pull_request,omitempty"`
-	SHA          string    `json:"head_sha"`
-	Conclusion   string    `json:"conclusion"`
-	Updated      time.Time `json:"updated_at"`
+	Event         string    `json:"event_type"`
+	Repository    string    `json:"repository"`
+	RepositoryID  int64     `json:"repository_id"`
+	Branch        string    `json:"branch"`
+	DefaultBranch string    `json:"default_branch"`
+	SHA           string    `json:"head_sha"`
+	Conclusion    string    `json:"conclusion"`
+	Updated       time.Time `json:"updated_at"`
 }
 
 func (c *ciRelay) handle(ctx context.Context, payload []byte) int {
@@ -88,29 +86,7 @@ func (c *ciRelay) snapshot(ctx context.Context, installation, id int64, full str
 		return nil, nil
 	}
 	branch, sha := event.GetHeadBranch(), event.GetHeadSHA()
-	msg := ciMessage{Event: "github_ci", Repository: full, RepositoryID: id, Branch: repo.GetDefaultBranch(), SHA: sha}
-	if branch != msg.Branch {
-		// GitHub can omit pull_requests even for open same-repository heads.
-		pulls, _, err := client.PullRequests.List(ctx, owner, name, &github.PullRequestListOptions{
-			State: "open", Head: owner + ":" + branch, Base: msg.Branch,
-		})
-		if err != nil {
-			return nil, err
-		}
-		for _, pr := range pulls {
-			head, base := pr.GetHead(), pr.GetBase()
-			if pr.GetState() == "open" && head.GetRepo().GetID() == id && base.GetRepo().GetID() == id &&
-				head.GetSHA() == sha && head.GetRef() == branch && base.GetRef() == msg.Branch {
-				if msg.Pull != 0 {
-					return nil, errors.New("ambiguous CI head")
-				}
-				msg.Pull = pr.GetNumber()
-			}
-		}
-		if msg.Pull <= 0 {
-			return nil, nil
-		}
-	}
+	msg := ciMessage{Event: "github_ci", Repository: full, RepositoryID: id, Branch: branch, DefaultBranch: repo.GetDefaultBranch(), SHA: sha}
 	suites, resp, err := client.Checks.ListCheckSuitesForRef(ctx, owner, name, "refs/heads/"+branch,
 		&github.ListCheckSuiteOptions{AppID: github.Ptr(int64(actionsID)), ListOptions: github.ListOptions{PerPage: 100}})
 	if resp != nil && resp.StatusCode == 404 {
@@ -122,9 +98,33 @@ func (c *ciRelay) snapshot(ctx context.Context, installation, id int64, full str
 	if suites == nil || resp.NextPage != 0 || suites.GetTotal() != len(suites.CheckSuites) {
 		return nil, errors.New("incomplete CI snapshot")
 	}
+	// A branch push and a pull request can share a commit. The suite's
+	// pull_requests field alone cannot distinguish those workflow triggers.
+	runs, resp, err := client.Actions.ListRepositoryWorkflowRuns(ctx, owner, name, &github.ListWorkflowRunsOptions{
+		HeadSHA: sha, Branch: branch, ListOptions: github.ListOptions{PerPage: 100},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if runs == nil || resp.NextPage != 0 || runs.GetTotalCount() != len(runs.WorkflowRuns) {
+		return nil, errors.New("incomplete workflow snapshot")
+	}
+	triggers := make(map[int64]string)
+	for _, run := range runs.WorkflowRuns {
+		if run.GetHeadSHA() == sha && run.GetHeadBranch() == branch {
+			triggers[run.GetCheckSuiteID()] = run.GetEvent()
+		}
+	}
 	found := false
 	for _, suite := range suites.CheckSuites {
 		if suite.GetApp().GetID() != actionsID || suite.GetHeadBranch() != branch || suite.GetHeadSHA() != sha {
+			continue
+		}
+		switch triggers[suite.GetID()] {
+		case "push", "schedule", "workflow_dispatch":
+		case "":
+			return nil, errors.New("workflow trigger unavailable")
+		default:
 			continue
 		}
 		if suite.GetID() == event.GetID() {
@@ -155,7 +155,7 @@ func (c *ciRelay) snapshot(ctx context.Context, installation, id int64, full str
 			msg.Updated = updated.UTC()
 		}
 	}
-	if !found || msg.Conclusion == "" {
+	if !found || msg.Conclusion == "" || (branch != msg.DefaultBranch && msg.Conclusion != "failure") {
 		return nil, nil
 	}
 	if msg.Updated.IsZero() {
@@ -164,7 +164,7 @@ func (c *ciRelay) snapshot(ctx context.Context, installation, id int64, full str
 	return &msg, nil
 }
 
-var hermesHTTP = &http.Client{Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+var paperclipHTTP = &http.Client{Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 func (c *ciRelay) send(ctx context.Context, msg ciMessage) error {
 	data, err := json.Marshal(msg)
@@ -175,37 +175,40 @@ func (c *ciRelay) send(ctx context.Context, msg ciMessage) error {
 	if err != nil {
 		return err
 	}
-	// Standard Webhooks signs the identity too. Hermes deduplicates the same
-	// snapshot across separate suite events and newly timestamped retries.
+	// Suite events and redeliveries for the same snapshot share a routine run.
 	id := fmt.Sprintf("ci-%x", sha256.Sum256(data))
-	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	mac := hmac.New(sha256.New, []byte(c.secret))
-	io.WriteString(mac, id+"."+ts+".")
 	mac.Write(data)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Webhook-Id", id)
-	req.Header.Set("Webhook-Timestamp", ts)
-	req.Header.Set("Webhook-Signature", "v1,"+base64.StdEncoding.EncodeToString(mac.Sum(nil)))
-	res, err := hermesHTTP.Do(req)
+	req.Header.Set("Idempotency-Key", id)
+	req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	res, err := paperclipHTTP.Do(req)
 	if err != nil {
 		return err
 	}
 	defer res.Body.Close()
 	var result struct {
-		Status     string
-		Reason     string
-		Route      string
-		DeliveryID string `json:"delivery_id"`
+		Status string `json:"status"`
+		Key    string `json:"idempotencyKey"`
+		Test   bool   `json:"test"`
 	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, 4097))
-	if err != nil || len(body) > 4096 || json.Unmarshal(body, &result) != nil {
-		return errors.New("invalid Hermes response")
+	if res.StatusCode != http.StatusAccepted || json.NewDecoder(io.LimitReader(res.Body, 65536)).Decode(&result) != nil {
+		return errors.New("unexpected Paperclip routine acknowledgement")
 	}
-	admitted := result.DeliveryID == id && (res.StatusCode == 202 && result.Status == "accepted" || res.StatusCode == 200 && result.Status == "duplicate")
-	suppressed := res.StatusCode == 200 && result.Status == "ignored" && result.Reason == "script" && result.Route == path.Base(req.URL.Path) && result.DeliveryID == ""
-	if !admitted && !suppressed {
-		return errors.New("unexpected Hermes acknowledgement")
+	// During setup Paperclip records only a test receipt. Replaying that
+	// delivery after activation will not start work.
+	if result.Status == "test_received" && result.Test {
+		slog.Info("Paperclip recorded CI setup test", "repository_id", msg.RepositoryID)
+		return nil
 	}
-	slog.Info("CI notification", "repository_id", msg.RepositoryID, "pr", msg.Pull, "sha", msg.SHA, "conclusion", msg.Conclusion, "delivery", id, "status", result.Status)
+	if result.Key != id {
+		return errors.New("Paperclip delivery key mismatch")
+	}
+	switch result.Status {
+	case "received", "coalesced", "issue_created", "completed":
+	default:
+		return errors.New("Paperclip routine did not accept CI")
+	}
+	slog.Info("CI notification", "repository_id", msg.RepositoryID, "sha", msg.SHA, "conclusion", msg.Conclusion, "delivery", id, "status", result.Status)
 	return nil
 }

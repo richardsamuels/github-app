@@ -25,7 +25,7 @@ func validRepository(full string) bool {
 }
 
 type ciConfig struct {
-	URL    string `toml:"hermes_url"`
+	URL    string `toml:"paperclip_url"`
 	Secret string `toml:"secret_file"`
 }
 
@@ -81,7 +81,7 @@ func readConfig(path string) (config, error) {
 		u, err := url.Parse(c.CI.URL)
 		if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
 			(u.Scheme != "https" && u.Scheme != "http") || c.CI.Secret == "" || strings.Trim(u.Path, "/") == "" {
-			return config{}, errors.New("set ci.hermes_url with the route path and ci.secret_file")
+			return config{}, errors.New("set ci.paperclip_url with the route path and ci.secret_file")
 		}
 	}
 	return c, nil
@@ -142,8 +142,8 @@ func newServer(c config) (*server, error) {
 		if err != nil {
 			return nil, err
 		}
-		if used[key] || strings.HasPrefix(key, "whsec_") {
-			return nil, errors.New("use a dedicated raw Hermes signing secret")
+		if used[key] {
+			return nil, errors.New("use a dedicated raw Paperclip signing secret")
 		}
 		apps, err := ghinstallation.NewAppsTransportKeyFromFile(http.DefaultTransport, c.AppID, c.Key)
 		if err != nil {
@@ -160,7 +160,7 @@ func newServer(c config) (*server, error) {
 
 func ciTokenScope(id int64) *github.InstallationTokenOptions {
 	return &github.InstallationTokenOptions{RepositoryIDs: []int64{id}, Permissions: &github.InstallationPermissions{
-		Checks: github.Ptr("read"), Metadata: github.Ptr("read"), PullRequests: github.Ptr("read"),
+		Actions: github.Ptr("read"), Checks: github.Ptr("read"), Metadata: github.Ptr("read"),
 	}}
 }
 
