@@ -140,7 +140,7 @@ func (s *server) publish(ctx context.Context, r *repository, pr int, sha, result
 	case "failure":
 		title = "Review unavailable"
 	case "success":
-		title = "No deletions"
+		title = "No manual approval needed"
 		if strings.HasPrefix(summary, unmanagedHeading) {
 			title = "Pruning disabled · resources retained and unmanaged"
 		}
