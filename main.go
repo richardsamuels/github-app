@@ -30,6 +30,7 @@ type repository struct {
 }
 
 type server struct {
+	ci                   *ciRelay
 	appID                int64
 	secret, check, label string
 	repos                map[string]*repository
@@ -48,6 +49,9 @@ func main() {
 	if err != nil {
 		slog.Error("startup failed", "error", err)
 		os.Exit(1)
+	}
+	if s.ci != nil {
+		go s.ci.recoverDeliveries()
 	}
 	for _, repo := range s.repos {
 		if repo.konflate != "" {
@@ -112,6 +116,10 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 	if !validSignature(r.Header, payload, []byte(s.secret)) {
 		slog.Warn("invalid webhook signature", "peer", r.RemoteAddr)
 		w.WriteHeader(401)
+		return
+	}
+	if s.ci != nil && r.Header.Get("X-GitHub-Event") == "check_suite" {
+		w.WriteHeader(s.ci.handle(r.Context(), payload))
 		return
 	}
 	if r.Header.Get("X-GitHub-Event") == "pull_request" {

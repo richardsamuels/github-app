@@ -37,6 +37,81 @@ Mount the app key, webhook secret and repository tokens read-only where the cont
 
 The app writes JSON logs to stderr. It verifies [GitHub webhook signatures](https://docs.github.com/en/webhooks/webhook-events-and-payloads#delivery-headers) with the Go client's HMAC verifier. GitHub documents SHA-256 and legacy SHA-1. For compatibility, the app also accepts SHA-512. It checks `X-Hub-Signature-512`, `X-Hub-Signature-256` and `X-Hub-Signature` in that order. Only the first present header counts. Invalid or duplicate values fail verification.
 
+## Send branch CI results to Paperclip
+
+The optional relay uses a Paperclip routine with an **App webhook** trigger.
+It works without Paperclip's GitHub connector. Leave the `[ci]` table out
+to disable delivery and recovery.
+
+1. Give the GitHub App **Actions**, **Checks** and **Metadata** read access
+   for CI. Keep any wider permissions required for approvals and Konflate.
+   Accept the permission update on existing installations and subscribe to
+   **Check suite** events.
+2. Create the routine in Paperclip. Select an App webhook trigger and copy
+   the full trigger URL and its signing secret. Use a dedicated secret of at
+   least 32 bytes. Mount it as a file and set `paperclip_url` and `secret_file`
+   in [config.example.toml](config.example.toml)'s `[ci]` section. Use HTTPS
+   outside a trusted network. Restart the app after editing the configuration.
+3. If Paperclip is waiting for a setup test, let a qualifying build finish
+   and confirm receipt. Activate the routine and check a new build. Paperclip
+   retains the test receipt and never runs that delivery as a real task.
+
+The relay covers every repository in the installation, including future
+additions. Each CI token can read Actions, Checks and Metadata for one
+repository. Approval checks and Konflate still require separate repository
+entries. A CI-only installation can omit those entries.
+
+The relay checks the current branch head and reads the workflow trigger
+for each Actions suite. It includes pushes, scheduled builds and manual
+dispatches. A push to a branch with an open PR still counts. PR workflows,
+including `pull_request_target`, never contribute to the result.
+
+Once all eligible suites finish, the default branch reports success,
+failure or cancellation. Other branches report only failures. A failure
+takes precedence over a cancellation, which takes precedence over success.
+Timeouts, startup failures, stale checks and required action count as
+failures. Neutral and skipped suites do not contribute. Superseded heads
+and deleted branches are ignored. More than 100 suites or runs for one
+snapshot require manual inspection.
+
+Paperclip receives the following JSON shape. It can start a routine on
+every accepted result, including a passing default branch. Configure the
+routine to restrict follow-up work to known repositories and actionable
+failures. Treat branch names as untrusted data and verify the current
+commit before making changes.
+
+```json
+{
+  "event_type": "github_ci",
+  "repository": "owner/repo",
+  "repository_id": 123456789,
+  "branch": "fix/build",
+  "default_branch": "main",
+  "head_sha": "0123456789abcdef0123456789abcdef01234567",
+  "conclusion": "failure",
+  "updated_at": "2026-12-20T10:00:00Z"
+}
+```
+
+### Recover failed deliveries
+
+At startup and every two minutes, the app uses an app JWT to scan up to 500
+recent [GitHub deliveries](https://docs.github.com/en/rest/apps/webhooks).
+It requests at most ten redeliveries per pass for completed check suites across
+all installations. It retries missing responses, HTTP 408, 429 and 5xx
+after at least 2, 4, 8 and 16 minutes. A successful attempt or an original
+delivery older than 50 minutes ends recovery. Other event types never replay.
+
+The relay signs the exact JSON body with HMAC-SHA256 in
+`X-Hub-Signature-256`. A stable `Idempotency-Key` lets Paperclip recognize
+the same snapshot across deliveries. The relay checks the HTTP 202 receipt
+and matching run key. Test receipts follow Paperclip's setup flow.
+
+A receipt confirms dispatch only. If Paperclip reports a failed or skipped
+run, inspect the routine and retry it there. GitHub redelivery reuses the
+same key. If GitHub never sent an event or the outage exceeded the recovery
+window, check the branch directly.
+
 ## Review Konflate deletions
 
 Set `konflate_url` in the repository table as shown in [config.example.toml](config.example.toml). Subscribe to **Pull request** and **Check run** events. Keep the token file configured. The service rejects direct submissions for this repository.
