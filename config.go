@@ -42,6 +42,7 @@ type config struct {
 		Token        string `toml:"token_file"`
 		Konflate     string `toml:"konflate_url"`
 		PushToken    string `toml:"konflate_push_token_file"`
+		SkipUnpruned bool   `toml:"skip_approval_when_pruning_disabled"`
 	} `toml:"repositories"`
 }
 
@@ -65,6 +66,9 @@ func readConfig(path string) (config, error) {
 	for full, entry := range c.Repos {
 		if !validRepository(full) || entry.ID <= 0 || ids[entry.ID] || entry.Installation <= 0 || entry.Token == "" {
 			return config{}, fmt.Errorf("invalid repository configuration for %q", full)
+		}
+		if entry.SkipUnpruned && entry.Konflate == "" {
+			return config{}, errors.New("skip_approval_when_pruning_disabled requires konflate_url")
 		}
 		if entry.PushToken != "" && entry.Konflate == "" {
 			return config{}, errors.New("konflate_push_token_file requires konflate_url")
@@ -135,7 +139,11 @@ func newServer(c config) (*server, error) {
 			return nil, err
 		}
 		owner, name, _ := strings.Cut(full, "/")
-		s.repos[full] = &repository{pushToken: push, konflate: strings.TrimRight(entry.Konflate, "/"), ID: entry.ID, Installation: entry.Installation, Token: token, client: client, protection: protection, owner: owner, name: name}
+		s.repos[full] = &repository{
+			pushToken: push, konflate: strings.TrimRight(entry.Konflate, "/"), skipUnpruned: entry.SkipUnpruned,
+			ID: entry.ID, Installation: entry.Installation, Token: token,
+			client: client, protection: protection, owner: owner, name: name,
+		}
 	}
 	if c.CI != nil {
 		key, err := readSecret(c.CI.Secret)

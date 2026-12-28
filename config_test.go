@@ -37,6 +37,9 @@ secret_file="/ci"
 		valid      bool
 	}{
 		{"defaults", data, true},
+		{"skip unpruned", data + "konflate_url='http://konflate:8080'\nskip_approval_when_pruning_disabled=true\n", true},
+		{"skip without URL", data + "skip_approval_when_pruning_disabled=true\n", false},
+		{"skip wrong type", data + "konflate_url='http://konflate:8080'\nskip_approval_when_pruning_disabled='true'\n", false},
 		{"separate CI", data + ci, true},
 		{"CI only", strings.Split(data, "[repositories.")[0] + ci, true},
 		{"no features", strings.Split(data, "[repositories.")[0], false},
@@ -65,6 +68,9 @@ token_file="/another"
 			c, err := readConfig(path)
 			if (err == nil) != tc.valid {
 				t.Fatalf("valid=%v, err=%v", tc.valid, err)
+			}
+			if tc.valid && c.Repos["org/project"].SkipUnpruned != (tc.name == "skip unpruned") {
+				t.Fatal("unexpected approval policy")
 			}
 			if tc.name == "defaults" && (c.Check != "Manual approval" || c.Label != "Approve") {
 				t.Error("missing defaults")

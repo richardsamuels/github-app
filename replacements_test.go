@@ -25,7 +25,7 @@ func TestReplacementOnlyRender(t *testing.T) {
 	env.PR.Open = true
 	env.PR.Number = env.Diff.PRNumber
 	env.PR.HeadSHA = env.Diff.HeadSHA
-	state, summary, err := env.plan(env.PR.Number, env.PR.HeadSHA)
+	state, summary, err := env.plan(env.PR.Number, env.PR.HeadSHA, false)
 	if err != nil || state != "success" || !strings.Contains(summary, "Generated ConfigMap replacements") {
 		t.Fatalf("result %s, %v, %s", state, err, summary)
 	}
@@ -112,5 +112,32 @@ func TestMixedReplacementPlan(t *testing.T) {
 	deletions, replacements, ok := strings.Cut(summary, "## Generated ConfigMap replacements")
 	if err != nil || state != "action_required" || !ok || !strings.Contains(deletions, "flux-system/registry") || strings.Contains(deletions, oldMap) || !strings.Contains(replacements, newMap) {
 		t.Fatalf("%s %v %s", state, err, summary)
+	}
+}
+
+func TestUnprunedRemovalWithReplacement(t *testing.T) {
+	const owner = "Kustomization flux-system/web"
+	_, repo, _, env := konflateTest(t)
+	repo.skipUnpruned = true
+	d := env["diff"].(object)
+	resources := rotation(owner)
+	d["resources"] = resources
+	d["summary"] = object{"removed": 1, "added": 1, "changed": 1}
+	state, summary, err := repo.plan(t.Context(), 7, headSHA)
+	if err != nil || state != "success" || strings.Contains(summary, "unmanaged") {
+		t.Fatalf("replacement alone: %s %v %s", state, err, summary)
+	}
+
+	d["resources"] = append(resources, diffResource{Kind: "Secret", Name: "default/registry", Parent: owner, Status: "removed"})
+	d["summary"].(object)["removed"] = 2
+	for _, tc := range []struct{ detail, want string }{
+		{"1 removed resource under " + owner + ", which does not prune; Flux will leave it running in-cluster, unmanaged", "action_required"},
+		{"2 removed resources under " + owner + ", which does not prune; Flux will leave them running in-cluster, unmanaged", "success"},
+	} {
+		d["warnings"] = []object{{"rule": "not-pruned", "level": "caution", "resource": owner, "detail": tc.detail}}
+		state, summary, err = repo.plan(t.Context(), 7, headSHA)
+		if err != nil || state != tc.want || !strings.Contains(summary, "default/registry") || !strings.Contains(summary, newMap) || strings.HasPrefix(summary, unmanagedHeading) != (tc.want == "success") {
+			t.Fatalf("%s: %s %v %s", tc.detail, state, err, summary)
+		}
 	}
 }
