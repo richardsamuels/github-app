@@ -13,6 +13,7 @@ Use this checklist with GitHub's [app recommendations](https://docs.github.com/e
 
 ## CI relay scope
 
+Plugin mode includes pull request and review metadata from the same repository.
 When enabled, the relay sends CI metadata to Paperclip for every installation,
 including repositories added later. Restrict the installation to trusted
 repositories and use a dedicated signing secret. Keep the Paperclip route private.

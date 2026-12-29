@@ -123,8 +123,17 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(s.ci.handle(r.Context(), payload))
 		return
 	}
-	if r.Header.Get("X-GitHub-Event") == "pull_request" {
-		s.opened(w, r, payload)
+	event := r.Header.Get("X-GitHub-Event")
+	if event == "pull_request" || event == "pull_request_review" {
+		status := http.StatusNoContent
+		if s.ci != nil && s.ci.config.Plugin {
+			status = s.ci.pullEvent(r.Context(), event, payload)
+		}
+		if event == "pull_request" {
+			s.opened(w, r, payload, status)
+		} else {
+			w.WriteHeader(status)
+		}
 		return
 	}
 	if r.Header.Get("X-GitHub-Event") != "check_run" {

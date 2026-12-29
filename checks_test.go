@@ -127,7 +127,9 @@ func (f *fixture) post(path string, body object, key string, want int) {
 		h := hmac.New(sha256.New, []byte(key))
 		h.Write(data)
 		req.Header.Set("X-Hub-Signature-256", fmt.Sprintf("sha256=%x", h.Sum(nil)))
-		if _, pr := body["pull_request"]; pr {
+		if _, review := body["review"]; review {
+			req.Header.Set("X-GitHub-Event", "pull_request_review")
+		} else if _, pr := body["pull_request"]; pr {
 			req.Header.Set("X-GitHub-Event", "pull_request")
 		} else if _, suite := body["check_suite"]; suite {
 			req.Header.Set("X-GitHub-Event", "check_suite")

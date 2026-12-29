@@ -25,6 +25,7 @@ func validRepository(full string) bool {
 }
 
 type ciConfig struct {
+	Plugin bool   `toml:"plugin"`
 	URL    string `toml:"paperclip_url"`
 	Secret string `toml:"secret_file"`
 }

@@ -29,6 +29,9 @@ type ciRelay struct {
 
 // Send only repository and CI metadata. Treat branch names as untrusted data.
 type ciMessage struct {
+	// Pull and Review identify GitHub objects, never Paperclip tasks.
+	Pull          int       `json:"pull_request,omitempty"`
+	Review        int64     `json:"review_id,omitempty"`
 	Event         string    `json:"event_type"`
 	Repository    string    `json:"repository"`
 	RepositoryID  int64     `json:"repository_id"`
@@ -112,7 +115,11 @@ func (c *ciRelay) snapshot(ctx context.Context, installation, id int64, full str
 	triggers := make(map[int64]string)
 	for _, run := range runs.WorkflowRuns {
 		if run.GetHeadSHA() == sha && run.GetHeadBranch() == branch {
-			triggers[run.GetCheckSuiteID()] = run.GetEvent()
+			trigger := run.GetEvent()
+			if trigger == "pull_request" && (!c.config.Plugin || run.GetHeadRepository().GetID() != id) {
+				trigger = "ignored"
+			}
+			triggers[run.GetCheckSuiteID()] = trigger
 		}
 	}
 	found := false
@@ -121,7 +128,7 @@ func (c *ciRelay) snapshot(ctx context.Context, installation, id int64, full str
 			continue
 		}
 		switch triggers[suite.GetID()] {
-		case "push", "schedule", "workflow_dispatch":
+		case "push", "schedule", "workflow_dispatch", "pull_request":
 		case "":
 			return nil, errors.New("workflow trigger unavailable")
 		default:
@@ -155,7 +162,7 @@ func (c *ciRelay) snapshot(ctx context.Context, installation, id int64, full str
 			msg.Updated = updated.UTC()
 		}
 	}
-	if !found || msg.Conclusion == "" || (branch != msg.DefaultBranch && msg.Conclusion != "failure") {
+	if !found || msg.Conclusion == "" || (!c.config.Plugin && branch != msg.DefaultBranch && msg.Conclusion != "failure") {
 		return nil, nil
 	}
 	if msg.Updated.IsZero() {
@@ -178,6 +185,11 @@ func (c *ciRelay) send(ctx context.Context, msg ciMessage) error {
 	// Suite events and redeliveries for the same snapshot share a routine run.
 	id := fmt.Sprintf("ci-%x", sha256.Sum256(data))
 	mac := hmac.New(sha256.New, []byte(c.secret))
+	if c.config.Plugin {
+		stamp := fmt.Sprint(time.Now().Unix())
+		req.Header.Set("X-Aselia-Timestamp", stamp)
+		mac.Write([]byte(stamp + "."))
+	}
 	mac.Write(data)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Idempotency-Key", id)
@@ -187,6 +199,17 @@ func (c *ciRelay) send(ctx context.Context, msg ciMessage) error {
 		return err
 	}
 	defer res.Body.Close()
+	if c.config.Plugin {
+		var receipt struct {
+			Status     string
+			DeliveryID string
+		}
+		if res.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(res.Body, 65536)).Decode(&receipt) != nil || receipt.Status != "success" || receipt.DeliveryID == "" {
+			return errors.New("unexpected plugin acknowledgement")
+		}
+		slog.Info("Paperclip plugin delivery", "event", msg.Event, "repository_id", msg.RepositoryID, "delivery", id)
+		return nil
+	}
 	var result struct {
 		Status string `json:"status"`
 		Key    string `json:"idempotencyKey"`
@@ -211,4 +234,52 @@ func (c *ciRelay) send(ctx context.Context, msg ciMessage) error {
 	}
 	slog.Info("CI notification", "repository_id", msg.RepositoryID, "sha", msg.SHA, "conclusion", msg.Conclusion, "delivery", id, "status", result.Status)
 	return nil
+}
+
+// Forward only metadata from signed, same-repository events. A fork can use
+// the same branch name as a local worktree without owning that worktree.
+func (c *ciRelay) pullEvent(ctx context.Context, kind string, body []byte) int {
+	var event struct {
+		Action       string                    `json:"action"`
+		Repo         *github.Repository        `json:"repository"`
+		Installation *github.Installation      `json:"installation"`
+		PR           *github.PullRequest       `json:"pull_request"`
+		Review       *github.PullRequestReview `json:"review"`
+	}
+	if json.Unmarshal(body, &event) != nil {
+		return http.StatusBadRequest
+	}
+	pr, repo := event.PR, event.Repo
+	head := pr.GetHead()
+	if repo.GetID() <= 0 || event.Installation.GetID() <= 0 || head.GetRepo().GetID() != repo.GetID() || pr.GetBase().GetRepo().GetID() != repo.GetID() || !validRepository(repo.GetFullName()) || pr.GetNumber() <= 0 || head.GetRef() == "" || !validCommitID.MatchString(head.GetSHA()) {
+		return http.StatusNoContent
+	}
+	msg := ciMessage{Event: "github_pr", Repository: repo.GetFullName(), RepositoryID: repo.GetID(), Branch: head.GetRef(), DefaultBranch: repo.GetDefaultBranch(), SHA: head.GetSHA(), Pull: pr.GetNumber(), Updated: pr.GetUpdatedAt().Time, Conclusion: event.Action}
+	if kind == "pull_request_review" {
+		msg.Review = event.Review.GetID()
+		if msg.Review <= 0 || (event.Action != "submitted" && event.Action != "dismissed") {
+			return http.StatusNoContent
+		}
+		msg.Conclusion = "review_" + strings.ToLower(event.Review.GetState())
+		switch msg.Conclusion {
+		case "review_approved", "review_changes_requested", "review_commented", "review_dismissed":
+		default:
+			return http.StatusNoContent
+		}
+	} else {
+		switch event.Action {
+		case "opened", "reopened", "synchronize", "ready_for_review":
+		case "closed":
+			if pr.GetMerged() {
+				msg.Conclusion = "merged"
+			}
+		default:
+			return http.StatusNoContent
+		}
+	}
+	if err := c.send(ctx, msg); err != nil {
+		slog.Warn("PR delivery failed", "repository_id", repo.GetID(), "pr", pr.GetNumber())
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusNoContent
 }
