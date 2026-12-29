@@ -39,9 +39,12 @@ The app writes JSON logs to stderr. It verifies [GitHub webhook signatures](http
 
 ## Send branch CI results to Paperclip
 
-The optional relay uses a Paperclip routine with an **App webhook** trigger.
+Choose one destination per instance. The default is a Paperclip routine with
+an **App webhook** trigger. For existing tasks, use the [plugin](#route-github-events-to-existing-tasks).
 It works without Paperclip's GitHub connector. Leave the `[ci]` table out
 to disable delivery and recovery.
+
+### Configure a routine
 
 1. Give the GitHub App **Actions**, **Checks** and **Metadata** read access
    for CI. Keep any wider permissions required for approvals and Konflate.
@@ -111,6 +114,29 @@ A receipt confirms dispatch only. If Paperclip reports a failed or skipped
 run, inspect the routine and retry it there. GitHub redelivery reuses the
 same key. If GitHub never sent an event or the outage exceeded the recovery
 window, check the branch directly.
+
+### Route GitHub events to existing tasks
+
+Install paperclip-webhooks 0.2.0 and configure its GitHub relay secret.
+Mount that same dedicated secret here. Use the plugin example in
+[config.example.toml](config.example.toml) and restart the app. Subscribe
+to Check suite, Pull request and Pull request review. Grant Actions, Checks,
+Metadata and Pull requests read access or retain the wider permissions
+needed for Konflate.
+
+Plugin mode includes successful and cancelled branch builds and same-repository
+`pull_request` workflows. It excludes forks and `pull_request_target`.
+The relay also sends the head branch, SHA, repository, PR number and action
+on open, reopen, synchronize, ready for review, close, merge, review submission
+and review dismissal. Review events include the review ID. No titles, bodies
+or comments are forwarded. The plugin decides whether a task is waiting.
+
+For this mode the HMAC input is the Unix seconds in `X-Aselia-Timestamp`,
+a period and the exact JSON body. A successful plugin receipt is HTTP 200
+with a delivery ID and status `success`. This includes ignored events.
+Automatic recovery covers check suites only. Check GitHub deliveries for
+missed PR events. To revert, restore the routine URL and its original
+secret and remove `plugin = true`.
 
 ## Review Konflate deletions
 

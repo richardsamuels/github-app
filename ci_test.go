@@ -37,6 +37,9 @@ func TestCIWebhook(t *testing.T) {
 		{"PR alongside push", "master", "success", "success", 204},
 		{"missing workflow", "master", "failure", "", 503},
 		{"scheduled", "main", "failure", "failure", 204},
+		{"plugin PR green", "feature/xyz", "success", "success", 204},
+		{"plugin PR fork", "feature/xyz", "failure", "", 204},
+		{"plugin push green", "feature/xyz", "success", "success", 204},
 		{"PR failure", "fix/build", "failure", "", 204},
 		{"other suite failed", "master", "success", "failure", 204},
 		{"pending", "master", "failure", "", 204},
@@ -59,6 +62,7 @@ func TestCIWebhook(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := setup(t)
+			plugin := strings.HasPrefix(tc.name, "plugin ")
 			suite := object{"id": 123, "app": object{"id": 15368}, "head_sha": headSHA, "head_branch": tc.branch, "conclusion": tc.result, "updated_at": "2026-12-20T10:00:00Z", "status": "completed"}
 			trigger := object{"id": 123, "app": object{"id": 15368}, "head_sha": headSHA, "head_branch": tc.branch, "conclusion": "failure", "status": "completed"}
 			event := object{"repository": object{"full_name": "org/project", "id": 102}, "installation": object{"id": 20}, "action": "completed", "check_suite": trigger}
@@ -99,7 +103,7 @@ func TestCIWebhook(t *testing.T) {
 					}
 					trigger := "push"
 					switch tc.name {
-					case "PR failure":
+					case "PR failure", "plugin PR green", "plugin PR fork":
 						trigger = "pull_request"
 					case "PR target":
 						trigger = "pull_request_target"
@@ -108,12 +112,16 @@ func TestCIWebhook(t *testing.T) {
 					case "missing workflow":
 						trigger = ""
 					}
+					headID := 102
+					if tc.name == "plugin PR fork" {
+						headID = 999
+					}
 					other := "push"
 					if tc.name == "PR alongside push" {
 						other = "pull_request"
 					}
 					json.NewEncoder(w).Encode(object{"total_count": 2, "workflow_runs": []object{
-						{"check_suite_id": 123, "head_sha": headSHA, "head_branch": tc.branch, "event": trigger},
+						{"head_repository": object{"id": headID}, "check_suite_id": 123, "head_sha": headSHA, "head_branch": tc.branch, "event": trigger},
 						{"check_suite_id": 124, "head_sha": headSHA, "head_branch": tc.branch, "event": other},
 					}})
 				})),
@@ -144,6 +152,9 @@ func TestCIWebhook(t *testing.T) {
 				data, _ := io.ReadAll(r.Body)
 				id := r.Header.Get("Idempotency-Key")
 				mac := hmac.New(sha256.New, []byte("relay"))
+				if plugin {
+					mac.Write([]byte(r.Header.Get("X-Aselia-Timestamp") + "."))
+				}
 				mac.Write(data)
 				if r.Method != "POST" || r.URL.Path != "/api/routine-triggers/public/test/fire" || r.Header.Get("Content-Type") != "application/json" ||
 					id != fmt.Sprintf("ci-%x", sha256.Sum256(data)) || r.Header.Get("X-Hub-Signature-256") != "sha256="+hex.EncodeToString(mac.Sum(nil)) {
@@ -154,6 +165,10 @@ func TestCIWebhook(t *testing.T) {
 					t.Errorf("unexpected notification %s", data)
 				}
 				ids <- id
+				if plugin {
+					json.NewEncoder(w).Encode(object{"status": "success", "deliveryId": "receipt"})
+					return
+				}
 				status := "issue_created"
 				switch tc.name {
 				case "setup receipt":
@@ -176,7 +191,7 @@ func TestCIWebhook(t *testing.T) {
 			}))
 			defer hs.Close()
 			if tc.name != "disabled" {
-				f.server.ci = &ciRelay{config: &ciConfig{URL: hs.URL + "/api/routine-triggers/public/test/fire"}, secret: "relay", client: func(installation, id int64) (*github.Client, error) {
+				f.server.ci = &ciRelay{config: &ciConfig{Plugin: plugin, URL: hs.URL + "/api/routine-triggers/public/test/fire"}, secret: "relay", client: func(installation, id int64) (*github.Client, error) {
 					if installation != 20 || id != 102 {
 						t.Errorf("unexpected token scope %d/%d", installation, id)
 					}
@@ -250,5 +265,83 @@ func TestCIRecovery(t *testing.T) {
 	}
 	if ids := c.candidates(append(history[:1:1], history[15:]...), now); len(ids) != 0 {
 		t.Error("retried exhausted delivery")
+	}
+}
+
+func TestPluginPR(t *testing.T) {
+	for _, tc := range []struct {
+		name, action, want string
+		code               int
+	}{
+		{"new", "opened", "opened", 204},
+		{"merged", "closed", "merged", 204},
+		{"closed", "closed", "closed", 204},
+		{"review", "submitted", "review_approved", 204},
+		{"ignored", "labeled", "", 204},
+		{"fork", "opened", "", 204},
+		{"routine", "opened", "", 204},
+		{"bad signature", "opened", "", 401},
+		{"rejected", "reopened", "reopened", 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t)
+			got := make(chan string, 1)
+			hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				data, _ := io.ReadAll(r.Body)
+				stamp := r.Header.Get("X-Aselia-Timestamp")
+				mac := hmac.New(sha256.New, []byte("relay"))
+				mac.Write([]byte(stamp + "."))
+				mac.Write(data)
+				if len(stamp) != 10 || r.Header.Get("X-Hub-Signature-256") != fmt.Sprintf("sha256=%x", mac.Sum(nil)) {
+					t.Error("bad signature")
+				}
+				var msg ciMessage
+				if json.Unmarshal(data, &msg) != nil || msg.Pull != 73 || msg.Event != "github_pr" || msg.Repository != "org/project" || msg.Branch != "feature/no-ticket" || msg.SHA != headSHA || strings.Contains(string(data), "private text") {
+					t.Errorf("unexpected event: %s", data)
+				}
+				if tc.name == "review" && msg.Review != 123 {
+					t.Error("missing review ID")
+				}
+				got <- msg.Conclusion
+				if tc.name == "rejected" {
+					w.WriteHeader(202)
+					return
+				}
+				json.NewEncoder(w).Encode(object{"status": "success", "deliveryId": "delivery"})
+			}))
+			defer hs.Close()
+			f.server.ci = &ciRelay{config: &ciConfig{Plugin: tc.name != "routine", URL: hs.URL}, secret: "relay"}
+			repo := object{"id": 102, "full_name": "org/project"}
+			head := object{"repo": repo, "ref": "feature/no-ticket", "sha": headSHA}
+			if tc.name == "fork" {
+				head["repo"] = object{"id": 103}
+			}
+			pr := object{"number": 73, "head": head, "base": object{"repo": repo}, "merged": tc.name == "merged", "body": "private text"}
+			body := object{"action": tc.action, "repository": repo, "installation": object{"id": 20}, "pull_request": pr}
+			if tc.name == "review" {
+				body["review"] = object{"id": 123, "state": "approved", "body": "private text"}
+			}
+			key := "secret"
+			if tc.name == "bad signature" {
+				key = "invalid"
+			}
+			f.post("/webhook", body, key, tc.code)
+			close(got)
+			if result := <-got; result != tc.want {
+				t.Errorf("got %q, want %q", result, tc.want)
+			}
+		})
+	}
+}
+
+func TestPluginFailureDoesNotSuppressKonflate(t *testing.T) {
+	f, _, event, _ := konflateTest(t)
+	event["pull_request"].(object)["head"].(object)["ref"] = "feature/no-ticket"
+	plugin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(502) }))
+	defer plugin.Close()
+	f.server.ci = &ciRelay{config: &ciConfig{Plugin: true, URL: plugin.URL}, secret: "relay"}
+	f.post("/webhook", event, "secret", 503)
+	if f.writes != 1 || f.run["status"] != "in_progress" {
+		t.Fatal("missing approval check")
 	}
 }

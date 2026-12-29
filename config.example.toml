@@ -16,3 +16,9 @@ token_file = "/run/secrets/owner-repo-token"
 # [ci]
 # paperclip_url = "https://paperclip.example.org/api/routine-triggers/public/REPLACE_ME/fire"
 # secret_file = "/run/secrets/paperclip-ci"
+
+# To route events to existing tasks instead, use this [ci] table alone.
+# [ci]
+# plugin = true
+# paperclip_url = "https://paperclip.example.org/api/plugins/paperclip-webhooks/webhooks/github"
+# secret_file = "/run/secrets/paperclip-github"

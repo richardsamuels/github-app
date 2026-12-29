@@ -260,7 +260,7 @@ func (r *repository) plan(ctx context.Context, n int, sha string) (string, strin
 	return env.plan(n, sha, r.skipUnpruned)
 }
 
-func (s *server) opened(w http.ResponseWriter, req *http.Request, body []byte) {
+func (s *server) opened(w http.ResponseWriter, req *http.Request, body []byte, relayStatus int) {
 	var event github.PullRequestEvent
 	if json.Unmarshal(body, &event) != nil {
 		w.WriteHeader(400)
@@ -269,12 +269,12 @@ func (s *server) opened(w http.ResponseWriter, req *http.Request, body []byte) {
 	switch event.GetAction() {
 	case "opened", "reopened", "synchronize", "ready_for_review":
 	default:
-		w.WriteHeader(204)
+		w.WriteHeader(relayStatus)
 		return
 	}
 	r := s.repos[event.GetRepo().GetFullName()]
 	if r == nil || r.konflate == "" {
-		w.WriteHeader(204)
+		w.WriteHeader(relayStatus)
 		return
 	}
 	pr := event.GetPullRequest()
@@ -289,7 +289,7 @@ func (s *server) opened(w http.ResponseWriter, req *http.Request, body []byte) {
 		failure(w, err)
 		return
 	}
-	w.WriteHeader(204)
+	w.WriteHeader(relayStatus)
 }
 
 // Reconcile completed snapshots on startup and after missed deliveries. Only
